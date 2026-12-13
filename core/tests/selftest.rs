@@ -110,7 +110,7 @@ fn start_server(port: u16, recorder: Recorder) {
                 password: mrdp_core::nt_hash_secret(PASS),
                 domain: None,
             }));
-            let _ = server.run().await;
+            let _ = mrdp_core::serve(&mut server, SocketAddr::from(([127, 0, 0, 1], port)), Arc::new(tokio::sync::Notify::new())).await;
         });
     });
     // 서버가 포트를 열 때까지 기다린다.
@@ -337,6 +337,25 @@ fn full_session(codecs: &[&str]) {
         assert!(Instant::now() < deadline, "키 이벤트가 서버에 도착하지 않음: {got:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn new_connection_takes_over() {
+    // 휴대폰이 붙어 있는 동안 PC로 접속하면 PC가 화면을 받아야 한다 (예전엔 검은 화면으로 기다림)
+    let port = free_port();
+    let rec = Recorder {
+        mapper: Arc::new(Mutex::new(KeyMapper::new(Config::default()))),
+        actions: Arc::new(Mutex::new(Vec::new())),
+    };
+    start_server(port, rec);
+    let (r1, mut f1) = connect(port, USER, PASS, MSTSC_RFX).expect("첫 접속");
+    let mut img1 = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+    assert!(wait_for_image(&mut stage(&r1), &mut f1, &mut img1), "첫 접속 화면");
+    // 첫 연결은 열어 둔 채로 두 번째 접속
+    let (r2, mut f2) = connect(port, USER, PASS, MSTSC_RFX).expect("두 번째 접속");
+    let mut img2 = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+    assert!(wait_for_image(&mut stage(&r2), &mut f2, &mut img2), "두 번째 접속도 화면을 받아야 함");
+    drop(f1);
 }
 
 #[test]

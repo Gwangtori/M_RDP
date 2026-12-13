@@ -86,6 +86,7 @@ pub unsafe extern "C" fn mrdp_clipboard_set_local_text(text: *const c_char) {
 
 struct Running {
     events: UnboundedSender<ServerEvent>,
+    stop: Arc<tokio::sync::Notify>,
     thread: JoinHandle<()>,
     session: Arc<Session>,
 }
@@ -180,6 +181,8 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
 
     let (tx, rx) = std::sync::mpsc::channel();
     let thread_session = Arc::clone(&session);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let thread_stop = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("mrdp-server".into())
         .spawn(move || {
@@ -198,7 +201,7 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
                 let _ = tx.send(server.event_sender().clone());
                 info!(%addr, "listening");
                 thread_session.state(STATE_LISTENING);
-                server.run().await
+                serve(&mut server, addr, thread_stop).await
             });
             if let Err(e) = result {
                 error!("server stopped: {e:#}");
@@ -209,7 +212,7 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
 
     match rx.recv() {
         Ok(events) => {
-            *guard = Some(Running { events, thread, session });
+            *guard = Some(Running { events, stop, thread, session });
             0
         }
         Err(_) => {
@@ -244,6 +247,41 @@ fn build_server(
         .build())
 }
 
+/// 접속을 받는다. 연결 중에 새 접속이 오면 기존 연결을 끊고 새 접속을 받는다.
+/// (ironrdp의 run()은 한 번에 하나만 처리해서, 휴대폰이 붙어 있으면 PC 접속이 검은 화면으로 기다렸다)
+pub async fn serve(server: &mut RdpServer, addr: SocketAddr, stop: Arc<tokio::sync::Notify>) -> anyhow::Result<()> {
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr).context("포트 열기 실패")?;
+    let listener = socket.listen(16)?;
+    let mut next = None;
+    loop {
+        let (stream, peer) = match next.take() {
+            Some(x) => x,
+            None => tokio::select! {
+                _ = stop.notified() => return Ok(()),
+                r = listener.accept() => r?,
+            },
+        };
+        let _ = stream.set_nodelay(true);
+        info!(%peer, "접속 시도");
+        tokio::select! {
+            r = server.run_connection(stream) => {
+                if let Err(error) = r {
+                    error!(?error, "Connection error");
+                }
+            }
+            r = listener.accept() => {
+                if let Ok((s, p)) = r {
+                    info!(old = %peer, new = %p, "새 접속이 와서 기존 연결을 끊음");
+                    next = Some((s, p));
+                }
+            }
+            _ = stop.notified() => return Ok(()),
+        }
+    }
+}
+
 /// 서버를 멈춘다.
 #[no_mangle]
 pub extern "C" fn mrdp_stop() {
@@ -251,6 +289,7 @@ pub extern "C" fn mrdp_stop() {
     if let Some(r) = r {
         r.session.release_all();
         let _ = r.events.send(ServerEvent::Quit("stop".into()));
+        r.stop.notify_one();
         let _ = r.thread.join();
     }
 }
