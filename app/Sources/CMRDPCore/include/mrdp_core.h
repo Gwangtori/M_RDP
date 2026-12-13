@@ -32,7 +32,14 @@ typedef struct {
     /* Windows에서 복사한 텍스트(UTF-8)를 Mac 클립보드에 넣는다 */
     void (*on_clipboard)(void *ctx, const char *text);
     bool clipboard_sync;
+    /* Windows에서 복사한 그림(CF_DIB)을 Mac 클립보드에 넣는다 */
+    void (*on_clipboard_image)(void *ctx, const uint8_t *data, size_t len);
 } MrdpConfig;
+
+/* 보낼 화면 안에서 Mac 화면이 놓일 자리 */
+void mrdp_content_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h);
+/* Mac 클립보드: 텍스트(NULL 가능)와 그림(CF_DIB, NULL 가능) */
+void mrdp_clipboard_set_local(const char *text, const uint8_t *dib, size_t len);
 
 /* Mac 해상도 맞추기 */
 void mrdp_set_display_modes(const uint32_t *pairs, size_t count);

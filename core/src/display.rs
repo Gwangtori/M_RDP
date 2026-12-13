@@ -79,6 +79,39 @@ pub fn best_mode(modes: &[DesktopSize], client: DesktopSize) -> Option<DesktopSi
         .max_by_key(|m| u32::from(m.width) * u32::from(m.height))
 }
 
+/// 보낼 화면 배치
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layout {
+    /// RDP 화면 크기 (= 클라이언트 창)
+    pub size: DesktopSize,
+    /// 그 안에서 Mac 화면이 놓일 자리 (x, y, w, h)
+    pub content: (u16, u16, u16, u16),
+    pub map: PointerMap,
+}
+
+/// 클라이언트 좌표 → Mac 포인트: ((x - ox) * sx, (y - oy) * sy), 화면 안으로 자름
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerMap {
+    pub ox: f64,
+    pub oy: f64,
+    pub sx: f64,
+    pub sy: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+impl Default for PointerMap {
+    fn default() -> Self {
+        Self { ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, max_x: f64::MAX, max_y: f64::MAX }
+    }
+}
+
+impl PointerMap {
+    pub fn point(&self, x: f64, y: f64) -> (f64, f64) {
+        (((x - self.ox) * self.sx).clamp(0.0, self.max_x), ((y - self.oy) * self.sy).clamp(0.0, self.max_y))
+    }
+}
+
 impl FrameStore {
     pub fn set_size_hint(&self, size: DesktopSize) {
         *self.size_hint.lock().unwrap_or_else(|e| e.into_inner()) = Some(size);
@@ -111,20 +144,35 @@ impl FrameStore {
         best_mode(&self.modes.lock().unwrap_or_else(|e| e.into_inner()), client)
     }
 
-    /// 지금 보내야 할 화면 크기와, 클라이언트 좌표 → Mac 포인트 배율
-    pub fn output(&self) -> Option<(DesktopSize, f64, f64)> {
+    /// 지금 보낼 화면 배치
+    pub fn output(&self) -> Option<Layout> {
         let points = self.hinted_size()?;
         let client = *self.client_size.lock().unwrap_or_else(|e| e.into_inner());
-        let out = match (self.wanted_mode(), client) {
+        let content = match (self.wanted_mode(), client) {
             (Some(m), _) => m,
             (None, Some(c)) => fit_size(points, c),
             (None, None) => points,
         };
-        Some((
-            out,
-            f64::from(points.width) / f64::from(out.width),
-            f64::from(points.height) / f64::from(out.height),
-        ))
+        // 화면 크기는 클라이언트 창과 똑같이 하고, Mac 화면은 가운데에 둔다(나머지는 검정).
+        // 창보다 작은 화면을 보내면 mstsc가 남는 곳을 지우지 않아 예전 화면이 겹쳐 보인다.
+        let size = match client {
+            Some(c) if c.width >= content.width && c.height >= content.height => c,
+            _ => content,
+        };
+        let x = ((size.width - content.width) / 2) & !1;
+        let y = ((size.height - content.height) / 2) & !1;
+        Some(Layout {
+            size,
+            content: (x, y, content.width, content.height),
+            map: PointerMap {
+                ox: f64::from(x),
+                oy: f64::from(y),
+                sx: f64::from(points.width) / f64::from(content.width),
+                sy: f64::from(points.height) / f64::from(content.height),
+                max_x: f64::from(points.width) - 1.0,
+                max_y: f64::from(points.height) - 1.0,
+            },
+        })
     }
 
     /// 연결이 끝나면 오래된 프레임을 버린다 (다음 연결에 이전 화면이 잠깐 보이지 않게).
@@ -176,9 +224,9 @@ impl RdpServerDisplay for Display {
     }
 
     async fn size(&mut self) -> DesktopSize {
-        if let Some((size, sx, sy)) = self.store.output() {
-            self.session.set_pointer_scale(sx, sy);
-            return size;
+        if let Some(l) = self.store.output() {
+            self.session.set_pointer_map(l.map);
+            return l.size;
         }
         // 크기를 모르면 첫 프레임을 잠깐 기다린다.
         for _ in 0..30 {
@@ -192,7 +240,7 @@ impl RdpServerDisplay for Display {
 
     async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
         self.session.on_connected();
-        let size = self.store.output().map(|o| o.0).or_else(|| self.store.current_size()).unwrap_or(DEFAULT_SIZE);
+        let size = self.store.output().map(|l| l.size).or_else(|| self.store.current_size()).unwrap_or(DEFAULT_SIZE);
         let mut pending = VecDeque::new();
         if !self.send_cursor_shape {
             pending.push_back(DisplayUpdate::HidePointer);
@@ -261,8 +309,8 @@ impl RdpServerDisplayUpdates for Updates {
             if let Some(f) = frame {
                 if f.width != self.size.width || f.height != self.size.height {
                     self.size = DesktopSize { width: f.width, height: f.height };
-                    if let Some((_, sx, sy)) = self.store.output() {
-                        self.session.set_pointer_scale(sx, sy);
+                    if let Some(l) = self.store.output() {
+                        self.session.set_pointer_map(l.map);
                     }
                     self.pending.push_back(DisplayUpdate::Resize(self.size));
                 }
@@ -327,19 +375,27 @@ mod tests {
     }
 
     #[test]
-    fn output_uses_matched_mode_one_to_one() {
+    fn output_pads_to_client_and_maps_pointer() {
         let s = FrameStore::default();
         s.set_size_hint(d(1800, 1169));
-        s.set_modes(vec![d(1512, 982), d(1800, 1169)]);
+        s.set_modes(vec![d(1512, 982), d(1800, 1169), d(2048, 1330)]);
         s.set_match_mode(true);
-        s.set_client_size(Some(d(1920, 1080)));
-        assert_eq!(s.output().unwrap().0, d(1512, 982));
-        // Mac이 그 해상도로 바뀐 뒤에는 1:1
-        s.set_size_hint(d(1512, 982));
-        let (o, sx, sy) = s.output().unwrap();
-        assert_eq!((o, sx, sy), (d(1512, 982), 1.0, 1.0));
+        s.set_client_size(Some(d(2560, 1440)));
+        let l = s.output().unwrap();
+        assert_eq!(l.size, d(2560, 1440), "화면 크기 = 클라이언트 창");
+        assert_eq!(l.content, (256, 54, 2048, 1330), "Mac 화면은 가운데");
+        // Mac이 그 해상도로 바뀐 뒤: 1:1, 여백만큼 빼기
+        s.set_size_hint(d(2048, 1330));
+        let m = s.output().unwrap().map;
+        assert_eq!(m.point(256.0, 54.0), (0.0, 0.0));
+        assert_eq!(m.point(256.0 + 100.0, 54.0 + 50.0), (100.0, 50.0));
+        assert_eq!(m.point(0.0, 0.0), (0.0, 0.0), "여백은 가장자리로");
+        // 해상도를 안 바꿀 때: 줄여서 가운데
         s.set_match_mode(false);
         s.set_size_hint(d(1800, 1169));
-        assert_eq!(s.output().unwrap().0.width % 8, 0);
+        s.set_client_size(Some(d(1920, 1080)));
+        let l = s.output().unwrap();
+        assert_eq!(l.size, d(1920, 1080));
+        assert_eq!(l.content.2 % 8, 0);
     }
 }

@@ -31,10 +31,17 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return w > 0 && h > 0 ? (Int(w), Int(h)) : nil
     }
 
-    /// 보내는 화면 / 포인트 비율 (커서 크기 맞추기용)
+    /// 보낼 화면 안에서 Mac 화면이 놓일 자리
+    static func contentRect() -> CGRect? {
+        var x: UInt32 = 0, y: UInt32 = 0, w: UInt32 = 0, h: UInt32 = 0
+        mrdp_content_rect(&x, &y, &w, &h)
+        return w > 0 && h > 0 ? CGRect(x: Int(x), y: Int(y), width: Int(w), height: Int(h)) : nil
+    }
+
+    /// 보내는 Mac 화면 / 포인트 비율 (커서 크기 맞추기용)
     static var outputScale: Double {
-        guard let o = outputSize() else { return 1 }
-        return Double(o.width) / Double(max(1, mainDisplaySize().width))
+        guard let r = contentRect() else { return 1 }
+        return Double(r.width) / Double(max(1, mainDisplaySize().width))
     }
 
     func start() async throws {
@@ -52,6 +59,11 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         cfg.width = out.width
         cfg.height = out.height
         cfg.scalesToFit = true
+        // 클라이언트 창과 같은 크기의 화면 가운데에 Mac 화면을 두고 나머지는 검게 채운다.
+        if let r = Self.contentRect(), r.width < CGFloat(out.width) || r.height < CGFloat(out.height) {
+            cfg.destinationRect = r
+            cfg.backgroundColor = CGColor(gray: 0, alpha: 1)
+        }
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)

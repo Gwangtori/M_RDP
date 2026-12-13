@@ -104,7 +104,7 @@ fn start_server(port: u16, hub: Arc<ClipboardHub>, to_mac: Arc<Mutex<Vec<String>
                 .with_hybrid(acceptor, identity.pub_key)
                 .with_input_handler(NoInput)
                 .with_display_handler(Display { store, session, send_cursor_shape: false })
-                .with_cliprdr_factory(Some(Box::new(Factory { hub, sink })))
+                .with_cliprdr_factory(Some(Box::new(Factory { hub, sink, image_sink: None })))
                 .build();
             server.set_credentials(Some(Credentials {
                 username: USER.into(),

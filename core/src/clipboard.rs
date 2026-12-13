@@ -18,6 +18,11 @@ use tracing::info;
 
 /// Windows에서 복사한 텍스트를 Mac에 넣는 콜백
 pub type TextSink = Arc<dyn Fn(String) + Send + Sync>;
+/// Windows에서 복사한 그림(CF_DIB 바이트)을 Mac에 넣는 콜백
+pub type ImageSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
+/// CF_DIB (BITMAPINFO + 픽셀)
+pub const CF_DIB: ClipboardFormatId = ClipboardFormatId::CF_DIB;
 
 /// 공유 상태: 지금 연결의 이벤트 채널과 Mac 쪽 최신 텍스트
 #[derive(Default)]
@@ -28,8 +33,9 @@ pub struct ClipboardHub {
 #[derive(Default)]
 struct Inner {
     sender: Option<UnboundedSender<ServerEvent>>,
-    /// 클라이언트에 알린 Mac 클립보드 텍스트
+    /// 클라이언트에 알린 Mac 클립보드 텍스트·그림(CF_DIB)
     local_text: Option<String>,
+    local_dib: Option<Vec<u8>>,
     /// 클립보드 채널이 준비됨 (연결 중)
     ready: bool,
     enabled: bool,
@@ -58,20 +64,40 @@ impl ClipboardHub {
 
     /// Mac 클립보드가 바뀌었다 (텍스트)
     pub fn set_local_text(&self, text: String) {
+        self.set_local(Some(text), None);
+    }
+
+    /// Mac 클립보드가 바뀌었다 (텍스트 그리고/또는 그림)
+    pub fn set_local(&self, text: Option<String>, dib: Option<Vec<u8>>) {
         let mut i = self.lock();
         if !i.enabled {
             return;
         }
-        info!(len = text.chars().count(), ready = i.ready, "clipboard: Mac에서 복사됨");
-        i.local_text = Some(text);
+        info!(
+            text_len = text.as_ref().map(|t| t.chars().count()),
+            image_bytes = dib.as_ref().map(Vec::len),
+            ready = i.ready,
+            "clipboard: Mac에서 복사됨"
+        );
+        i.local_text = text;
+        i.local_dib = dib;
         if i.ready {
-            Self::send(&i, ClipboardMessage::SendInitiateCopy(text_formats()));
+            Self::send(&i, ClipboardMessage::SendInitiateCopy(i.formats()));
         }
     }
 }
 
-fn text_formats() -> Vec<ClipboardFormat> {
-    vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+impl Inner {
+    fn formats(&self) -> Vec<ClipboardFormat> {
+        let mut v = Vec::new();
+        if self.enabled && self.local_text.is_some() {
+            v.push(ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT));
+        }
+        if self.enabled && self.local_dib.is_some() {
+            v.push(ClipboardFormat::new(CF_DIB));
+        }
+        v
+    }
 }
 
 /// 연결마다 만들어지는 백엔드
@@ -79,6 +105,9 @@ fn text_formats() -> Vec<ClipboardFormat> {
 pub struct Backend {
     hub: HubRef,
     sink: SinkRef,
+    image_sink: ImageSinkRef,
+    /// 마지막으로 Windows에 요청한 형식
+    pending: Option<ClipboardFormatId>,
 }
 
 impl_as_any!(Backend);
@@ -95,6 +124,12 @@ impl std::fmt::Debug for SinkRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("TextSink") }
 }
 
+#[derive(Clone)]
+struct ImageSinkRef(Option<ImageSink>);
+impl std::fmt::Debug for ImageSinkRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ImageSink") }
+}
+
 impl CliprdrBackend for Backend {
     fn temporary_directory(&self) -> &str {
         ".cliprdr"
@@ -109,15 +144,15 @@ impl CliprdrBackend for Backend {
         i.ready = true;
         info!("clipboard ready");
         // 연결 직전에 Mac에서 복사한 텍스트도 바로 붙여넣을 수 있게 알린다.
-        if i.enabled && i.local_text.is_some() {
-            ClipboardHub::send(&i, ClipboardMessage::SendInitiateCopy(text_formats()));
+        let f = i.formats();
+        if !f.is_empty() {
+            ClipboardHub::send(&i, ClipboardMessage::SendInitiateCopy(f));
         }
     }
 
     fn on_request_format_list(&mut self) {
         let i = self.hub.0.lock();
-        let formats = if i.enabled && i.local_text.is_some() { text_formats() } else { Vec::new() };
-        ClipboardHub::send(&i, ClipboardMessage::SendInitiateCopy(formats));
+        ClipboardHub::send(&i, ClipboardMessage::SendInitiateCopy(i.formats()));
     }
 
     fn on_process_negotiated_capabilities(&mut self, _capabilities: ClipboardGeneralCapabilityFlags) {}
@@ -129,16 +164,31 @@ impl CliprdrBackend for Backend {
         if !i.enabled {
             return;
         }
-        if available_formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT) {
-            ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT));
+        let has = |id: ClipboardFormatId| available_formats.iter().any(|f| f.id() == id);
+        // 텍스트가 있으면 텍스트, 없으면 그림
+        let want = if has(ClipboardFormatId::CF_UNICODETEXT) {
+            Some(ClipboardFormatId::CF_UNICODETEXT)
+        } else if has(CF_DIB) && self.image_sink.0.is_some() {
+            Some(CF_DIB)
+        } else {
+            None
+        };
+        self.pending = want;
+        if let Some(f) = want {
+            ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(f));
         }
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         let i = self.hub.0.lock();
         info!(format = request.format.value(), have = i.local_text.is_some(), "clipboard: Windows가 붙여넣기 요청");
-        let resp = match (&i.local_text, request.format) {
-            (Some(t), ClipboardFormatId::CF_UNICODETEXT) if i.enabled => OwnedFormatDataResponse::new_unicode_string(t),
+        let resp = match request.format {
+            ClipboardFormatId::CF_UNICODETEXT if i.enabled && i.local_text.is_some() => {
+                OwnedFormatDataResponse::new_unicode_string(i.local_text.as_deref().unwrap_or_default())
+            }
+            f if f == CF_DIB && i.enabled && i.local_dib.is_some() => {
+                OwnedFormatDataResponse::new_data(i.local_dib.clone().unwrap_or_default())
+            }
             _ => OwnedFormatDataResponse::new_error(),
         };
         ClipboardHub::send(&i, ClipboardMessage::SendFormatData(resp));
@@ -147,6 +197,14 @@ impl CliprdrBackend for Backend {
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
         if response.is_error() {
             info!("clipboard: Windows가 오류 응답");
+            return;
+        }
+        if self.pending.take() == Some(CF_DIB) {
+            let data = response.data().to_vec();
+            info!(bytes = data.len(), "clipboard: Windows 그림 받음 → Mac");
+            if let Some(sink) = &self.image_sink.0 {
+                sink(data);
+            }
             return;
         }
         match response.to_unicode_string() {
@@ -183,11 +241,17 @@ impl Drop for Backend {
 pub struct Factory {
     pub hub: Arc<ClipboardHub>,
     pub sink: TextSink,
+    pub image_sink: Option<ImageSink>,
 }
 
 impl CliprdrBackendFactory for Factory {
     fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
-        Box::new(Backend { hub: HubRef(Arc::clone(&self.hub)), sink: SinkRef(Arc::clone(&self.sink)) })
+        Box::new(Backend {
+            hub: HubRef(Arc::clone(&self.hub)),
+            sink: SinkRef(Arc::clone(&self.sink)),
+            image_sink: ImageSinkRef(self.image_sink.clone()),
+            pending: None,
+        })
     }
 }
 

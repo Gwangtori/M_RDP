@@ -41,6 +41,22 @@ pub struct MrdpConfig {
     /// Windows에서 복사한 텍스트를 Mac 클립보드에 넣는 콜백 (UTF-8)
     pub on_clipboard: Option<ClipboardCallback>,
     pub clipboard_sync: bool,
+    /// Windows에서 복사한 그림(CF_DIB 바이트)을 Mac 클립보드에 넣는 콜백
+    pub on_clipboard_image: Option<ClipboardImageCallback>,
+}
+
+pub type ClipboardImageCallback = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+
+/// Mac 클립보드가 바뀌었다: 텍스트(없으면 NULL)와 그림(CF_DIB, 없으면 NULL/0)
+///
+/// # Safety
+/// `text`는 NULL이거나 NUL로 끝나는 UTF-8, `dib`는 NULL이거나 `len` 바이트를 읽을 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_clipboard_set_local(text: *const c_char, dib: *const u8, len: usize) {
+    // SAFETY: 위 문서 참고
+    let t = if text.is_null() { None } else { Some(unsafe { cstr(text) }) };
+    let d = if dib.is_null() || len == 0 { None } else { Some(unsafe { std::slice::from_raw_parts(dib, len) }.to_vec()) };
+    clipboard_hub().set_local(t, d);
 }
 
 pub type ClipboardCallback = extern "C" fn(ctx: *mut c_void, text: *const c_char);
@@ -153,6 +169,14 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
             }
         })
     };
+    let image_sink: clipboard::ImageSink = {
+        let (ctx, cb) = (c.ctx as usize, c.on_clipboard_image);
+        Arc::new(move |data: Vec<u8>| {
+            if let Some(f) = cb {
+                f(ctx as *mut c_void, data.as_ptr(), data.len());
+            }
+        })
+    };
 
     let (tx, rx) = std::sync::mpsc::channel();
     let thread_session = Arc::clone(&session);
@@ -168,7 +192,7 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
                 }
             };
             let result = rt.block_on(async {
-                let mut server = build_server(addr, &data_dir, Arc::clone(&thread_session), send_cursor_shape, clip_sink)
+                let mut server = build_server(addr, &data_dir, Arc::clone(&thread_session), send_cursor_shape, clip_sink, image_sink)
                     .context("서버 구성 실패")?;
                 server.set_credentials(Some(Credentials { username, password, domain: None }));
                 let _ = tx.send(server.event_sender().clone());
@@ -202,6 +226,7 @@ fn build_server(
     session: Arc<Session>,
     send_cursor_shape: bool,
     clip_sink: clipboard::TextSink,
+    image_sink: clipboard::ImageSink,
 ) -> anyhow::Result<RdpServer> {
     let identity = tls::load_or_create_identity(data_dir)?;
     let acceptor = identity.make_acceptor()?;
@@ -211,7 +236,11 @@ fn build_server(
         .with_hybrid(acceptor, identity.pub_key)
         .with_input_handler(InputHandler(session))
         .with_display_handler(display)
-        .with_cliprdr_factory(Some(Box::new(clipboard::Factory { hub: Arc::clone(clipboard_hub()), sink: clip_sink })))
+        .with_cliprdr_factory(Some(Box::new(clipboard::Factory {
+            hub: Arc::clone(clipboard_hub()),
+            sink: clip_sink,
+            image_sink: Some(image_sink),
+        })))
         .build())
 }
 
@@ -262,8 +291,8 @@ pub extern "C" fn mrdp_set_desktop_size(width: u32, height: u32) {
         if width > 0 && height > 0 {
             frames().set_size_hint(ironrdp_server::DesktopSize { width, height });
             // 접속 중에 Mac 해상도가 바뀌면 마우스 좌표 배율도 바로 맞춘다.
-            if let (Some(r), Some((_, sx, sy))) = (running().as_ref(), frames().output()) {
-                r.session.set_pointer_scale(sx, sy);
+            if let (Some(r), Some(l)) = (running().as_ref(), frames().output()) {
+                r.session.set_pointer_map(l.map);
             }
         }
     }
@@ -315,13 +344,29 @@ pub unsafe extern "C" fn mrdp_wanted_mode(width: *mut u32, height: *mut u32) {
     }
 }
 
+/// 보낼 화면 안에서 Mac 화면이 놓일 자리 (x, y, w, h). 모르면 모두 0.
+///
+/// # Safety
+/// 네 포인터 모두 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_content_rect(x: *mut u32, y: *mut u32, w: *mut u32, h: *mut u32) {
+    let (a, b, c, d) = frames().output().map(|l| l.content).unwrap_or((0, 0, 0, 0));
+    // SAFETY: 위 문서 참고
+    unsafe {
+        if !x.is_null() { *x = u32::from(a); }
+        if !y.is_null() { *y = u32::from(b); }
+        if !w.is_null() { *w = u32::from(c); }
+        if !h.is_null() { *h = u32::from(d); }
+    }
+}
+
 /// 지금 캡처해서 보내야 할 화면 크기 (클라이언트 창에 맞춘 크기). 모르면 0을 돌려준다.
 ///
 /// # Safety
 /// `width`, `height`는 쓸 수 있는 포인터여야 한다.
 #[no_mangle]
 pub unsafe extern "C" fn mrdp_output_size(width: *mut u32, height: *mut u32) {
-    let (w, h) = frames().output().map(|(s, _, _)| (u32::from(s.width), u32::from(s.height))).unwrap_or((0, 0));
+    let (w, h) = frames().output().map(|l| (u32::from(l.size.width), u32::from(l.size.height))).unwrap_or((0, 0));
     // SAFETY: 위 문서 참고
     unsafe {
         if !width.is_null() { *width = w; }

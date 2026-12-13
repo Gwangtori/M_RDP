@@ -115,7 +115,13 @@ final class ServerController {
                             let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
                             DispatchQueue.main.async { MainActor.assumeIsolated { me.clipboard.setFromRemote(s) } }
                         },
-                        clipboard_sync: Self.clipboardSync
+                        clipboard_sync: Self.clipboardSync,
+                        on_clipboard_image: { ctx, data, len in
+                            guard let ctx, let data, len > 0 else { return }
+                            let d = Data(bytes: data, count: len)
+                            let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
+                            DispatchQueue.main.async { MainActor.assumeIsolated { me.clipboard.setImageFromRemote(dib: d) } }
+                        }
                     )
                     return mrdp_start(&cfg)
                 }

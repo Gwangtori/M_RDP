@@ -160,9 +160,6 @@ pub struct KeyMapper {
     /// 한국어 키보드의 한/영·한자 전용 키를 마지막으로 누른 시각.
     /// 이 키들은 뗌 신호 없이 누름만 오는 경우가 있어서, "눌린 상태"로 추적하면 두 번째부터 무시된다.
     last_ime_key: Option<(u8, std::time::Instant)>,
-    /// 오른쪽 Alt(한/영) 누름을 받았는지. release_all로 지워지지 않는다.
-    /// Windows 한국어 IME는 한/영 키의 누름을 먹고 뗌만 보내므로, 누름 없이 뗌만 오면 그때 전환한다.
-    ralt_down_seen: bool,
 }
 
 impl KeyMapper {
@@ -175,7 +172,6 @@ impl KeyMapper {
             pressed: HashMap::new(),
             alt_tab_active: false,
             last_ime_key: None,
-            ralt_down_seen: false,
         }
     }
 
@@ -307,7 +303,6 @@ impl KeyMapper {
         }
         let is_hangul = self.config.right_alt_is_hangul && phys == (sc::ALT, true);
         if is_hangul {
-            self.ralt_down_seen = true;
             if !self.pressed.contains_key(&phys) {
                 out.push(Action::ToggleInputSource);
             }
@@ -436,13 +431,11 @@ impl KeyMapper {
         let mut out = Vec::new();
         let phys = (code, ext);
 
-        // 한/영(오른쪽 Alt): 누름을 못 받고 뗌만 왔으면 여기서 전환한다.
+        // 한/영(오른쪽 Alt)을 누름 없이 뗌만 받으면 아무것도 하지 않는다.
+        // mstsc는 창에 포커스가 올 때마다 "동기화 + 오른쪽 Alt 뗌"을 보낸다 (실제 로그). 한/영 키가 아니다.
         if self.config.right_alt_is_hangul && phys == (sc::ALT, true) {
             self.pressed.remove(&phys);
             self.win.ralt = false;
-            if !std::mem::take(&mut self.ralt_down_seen) {
-                out.push(Action::ToggleInputSource);
-            }
             return out;
         }
         let is_win_mod = self.set_win_mod(code, ext, false);
@@ -671,18 +664,16 @@ mod tests {
         assert_eq!(m.flags(), 0);
     }
 
-    /// Windows 한국어 IME는 한/영 키 누름을 먹고 "동기화 + 뗌"만 보낸다 (실제 mstsc 로그).
+    /// mstsc는 포커스를 얻을 때 "동기화 + 오른쪽 Alt 뗌"을 보낸다. 이걸로 한/영이 바뀌면 안 된다.
+    /// 진짜 한/영 키는 0xF2(확장)로 누름만 온다 (실제 mstsc 로그).
     #[test]
-    fn hangul_release_only_toggles() {
+    fn focus_sync_does_not_toggle_but_hangul_key_does() {
         let mut m = km();
         for _ in 0..3 {
-            assert!(m.release_all().is_empty()); // Synchronize
-            assert_eq!(m.key(sc::ALT, true, false), vec![Action::ToggleInputSource]);
+            assert!(m.release_all().is_empty());
+            assert!(m.key(sc::ALT, true, false).is_empty());
         }
-        // 누름과 뗌이 다 오면 누를 때 한 번만 (중간에 동기화가 끼어도)
-        assert_eq!(m.key(sc::ALT, true, true), vec![Action::ToggleInputSource]);
-        m.release_all();
-        assert!(m.key(sc::ALT, true, false).is_empty());
+        assert_eq!(m.key(sc::HANGUL_ALT, true, true), vec![Action::ToggleInputSource]);
         assert_eq!(m.flags(), 0);
     }
 

@@ -50,8 +50,8 @@ impl Callbacks {
 struct Input {
     mapper: KeyMapper,
     mouse: Mouse,
-    /// 클라이언트 좌표 → Mac 포인트 배율 (보내는 화면을 줄이거나 키웠을 때)
-    scale: (f64, f64),
+    /// 클라이언트 좌표 → Mac 포인트 (여백·배율)
+    map: crate::display::PointerMap,
 }
 
 pub struct Session {
@@ -74,7 +74,7 @@ impl Session {
     pub fn new(cb: Callbacks, config: Config) -> Self {
         Self {
             cb,
-            input: Mutex::new(Input { mapper: KeyMapper::new(config), mouse: Mouse::default(), scale: (1.0, 1.0) }),
+            input: Mutex::new(Input { mapper: KeyMapper::new(config), mouse: Mouse::default(), map: Default::default() }),
             terminal_apps: Mutex::new(DEFAULT_TERMINAL_APPS.iter().map(|s| (*s).to_owned()).collect()),
         }
     }
@@ -107,8 +107,8 @@ impl Session {
         i.mouse.release_all();
     }
 
-    pub fn set_pointer_scale(&self, sx: f64, sy: f64) {
-        self.lock().scale = (sx, sy);
+    pub fn set_pointer_map(&self, map: crate::display::PointerMap) {
+        self.lock().map = map;
     }
 
     pub fn set_frontmost_app(&self, bundle_id: &str) {
@@ -168,7 +168,7 @@ impl RdpServerInputHandler for InputHandler {
 
     fn mouse(&mut self, event: MouseEvent) {
         let mut i = self.0.lock();
-        let (sx, sy) = i.scale;
+        let map = i.map;
         let m = &mut i.mouse;
         match event {
             MouseEvent::Move { x, y } => {
@@ -177,11 +177,15 @@ impl RdpServerInputHandler for InputHandler {
                 if x == 0 && y == 0 && (cx > 64.0 || cy > 64.0) {
                     return;
                 }
-                m.move_to(f64::from(x) * sx, f64::from(y) * sy);
+                let (px, py) = map.point(f64::from(x), f64::from(y));
+                m.move_to(px, py);
             }
             MouseEvent::RelMove { x, y } => {
                 let (cx, cy) = m.current_position();
-                m.move_to(cx + f64::from(x) * sx, cy + f64::from(y) * sy);
+                m.move_to(
+                    (cx + f64::from(x) * map.sx).clamp(0.0, map.max_x),
+                    (cy + f64::from(y) * map.sy).clamp(0.0, map.max_y),
+                );
             }
             MouseEvent::LeftPressed => m.button(Button::Left, true),
             MouseEvent::LeftReleased => m.button(Button::Left, false),
