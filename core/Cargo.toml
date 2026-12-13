@@ -1,0 +1,42 @@
+[package]
+name = "mrdp_core"
+version = "0.1.0"
+edition = "2021"
+description = "M_RDP: macOS RDP server core (IronRDP)"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ironrdp-server = { version = "0.13", features = ["helper"] }
+ironrdp-cliprdr = "0.7"
+ironrdp-core = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+core-graphics = { version = "0.24", features = ["highsierra"] }
+core-foundation = "0.10"
+md4 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+debug = false
+strip = "debuginfo"
+
+[dev-dependencies]
+ironrdp = { version = "0.17", features = ["session", "connector", "graphics", "pdu"] }
+ironrdp-blocking = "0.10"
+sspi = { version = "0.21", features = ["network_client"] }
+tokio-rustls = "0.26"
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+
+# 한국어 키보드(keyboardType=8) 접속 거부 문제를 고친 ironrdp-pdu (vendor/ironrdp-pdu/src/gcc/core_data/client.rs)
+[patch.crates-io]
+ironrdp-pdu = { path = "vendor/ironrdp-pdu" }

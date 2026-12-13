@@ -1,0 +1,22 @@
+# 빌드 결과
+target/
+.build/
+/dist/
+*.pkg
+*.app/
+*.icns
+*.iconset/
+
+# macOS
+.DS_Store
+
+# 개인 데이터·비밀 (절대 올리지 않음)
+*.pem
+*.key
+*.p12
+*.log
+credential
+.env*
+.claude/
+.vscode/
+.idea/

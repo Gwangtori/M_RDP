@@ -1,0 +1,64 @@
+// M_RDP 서버 코어 (Rust, core/src/lib.rs) C API
+#ifndef MRDP_CORE_H
+#define MRDP_CORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// on_ui 요청 코드
+#define MRDP_UI_TOGGLE_INPUT_SOURCE 1
+#define MRDP_UI_TOGGLE_CAPS_LOCK 2
+#define MRDP_UI_CAPS_LOCK_OFF 3
+
+// on_state 상태 코드
+#define MRDP_STATE_LISTENING 0
+#define MRDP_STATE_CONNECTED 1
+#define MRDP_STATE_ERROR 2
+
+typedef void (*mrdp_ui_callback)(void *ctx, int32_t request);
+typedef void (*mrdp_state_callback)(void *ctx, int32_t state);
+
+typedef struct {
+    uint16_t port;
+    const char *username;
+    const char *password;
+    const char *data_dir;
+    bool send_cursor_shape;
+    bool right_alt_is_hangul;
+    void *ctx;
+    mrdp_ui_callback on_ui;
+    mrdp_state_callback on_state;
+    /* Windows에서 복사한 텍스트(UTF-8)를 Mac 클립보드에 넣는다 */
+    void (*on_clipboard)(void *ctx, const char *text);
+    bool clipboard_sync;
+} MrdpConfig;
+
+/* 클립보드 동기화 */
+void mrdp_set_clipboard_sync(bool on);
+void mrdp_clipboard_set_local_text(const char *text);
+
+int32_t mrdp_start(const MrdpConfig *config);
+void mrdp_stop(void);
+void mrdp_set_credentials(const char *username, const char *password);
+void mrdp_push_frame(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t stride);
+void mrdp_set_desktop_size(uint32_t width, uint32_t height);
+
+/* 화면 배율 (Retina = 2.0) */
+void mrdp_set_backing_scale(double scale);
+
+/* 지금 캡처해서 보낼 크기 (클라이언트 창에 맞춤). 모르면 0. */
+void mrdp_output_size(uint32_t *width, uint32_t *height);
+void mrdp_push_cursor(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y);
+void mrdp_set_frontmost_app(const char *bundle_id);
+void mrdp_set_terminal_apps(const char *csv);
+size_t mrdp_cert_fingerprint(const char *data_dir, char *out, size_t cap);
+
+/* 비밀번호의 NT 해시를 "$NTLM$:<hex>" 형식으로 out에 쓴다. 이 문자열을 비밀번호 대신
+   mrdp_start / mrdp_set_credentials에 넘기면 평문 없이 인증된다. 쓴 바이트 수, 실패 시 0. */
+size_t mrdp_nt_hash(const char *password, char *out, size_t cap);
+
+/* 앱(Swift) 쪽 메시지를 mrdp.log에 남긴다. 서버가 한 번이라도 시작된 뒤에만 기록된다. */
+void mrdp_log(const char *message);
+
+#endif

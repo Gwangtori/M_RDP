@@ -1,0 +1,408 @@
+//! M_RDP 서버 코어.
+//!
+//! 메뉴바 앱(Swift)에 정적 라이브러리로 링크된다. 앱과 같은 프로세스에서 돌기 때문에
+//! 화면 기록·손쉬운 사용 권한을 앱과 함께 쓴다. C API는 `include/mrdp_core.h` 참고.
+
+pub mod display;
+pub mod inject;
+pub mod keymap;
+pub mod session;
+mod clipboard;
+pub mod tls;
+
+use std::ffi::{c_char, c_void, CStr};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+
+use anyhow::Context as _;
+use bytes::Bytes;
+use ironrdp_server::{Credentials, RdpServer, ServerEvent};
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{error, info};
+
+use display::{Cursor, Display, Frame, FrameStore};
+use session::{Callbacks, InputHandler, Session, StateCallback, UiCallback, STATE_ERROR, STATE_LISTENING};
+
+/// Swift에서 넘겨주는 시작 설정
+#[repr(C)]
+pub struct MrdpConfig {
+    pub port: u16,
+    pub username: *const c_char,
+    pub password: *const c_char,
+    /// 인증서·로그를 둘 폴더 (~/Library/Application Support/M_RDP)
+    pub data_dir: *const c_char,
+    pub send_cursor_shape: bool,
+    pub right_alt_is_hangul: bool,
+    pub ctx: *mut c_void,
+    pub on_ui: Option<UiCallback>,
+    pub on_state: Option<StateCallback>,
+    /// Windows에서 복사한 텍스트를 Mac 클립보드에 넣는 콜백 (UTF-8)
+    pub on_clipboard: Option<ClipboardCallback>,
+    pub clipboard_sync: bool,
+}
+
+pub type ClipboardCallback = extern "C" fn(ctx: *mut c_void, text: *const c_char);
+
+/// 클립보드 공유 상태 (앱 수명 동안 하나)
+fn clipboard_hub() -> &'static Arc<clipboard::ClipboardHub> {
+    static HUB: OnceLock<Arc<clipboard::ClipboardHub>> = OnceLock::new();
+    HUB.get_or_init(|| clipboard::ClipboardHub::new(true))
+}
+
+/// 클립보드 동기화 켜기/끄기
+#[no_mangle]
+pub extern "C" fn mrdp_set_clipboard_sync(on: bool) {
+    clipboard_hub().set_enabled(on);
+}
+
+/// Mac 클립보드 텍스트가 바뀌었다고 알린다.
+///
+/// # Safety
+/// `text`는 NUL로 끝나는 UTF-8 문자열이어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_clipboard_set_local_text(text: *const c_char) {
+    // SAFETY: 위 문서 참고
+    let t = unsafe { cstr(text) };
+    clipboard_hub().set_local_text(t);
+}
+
+struct Running {
+    events: UnboundedSender<ServerEvent>,
+    thread: JoinHandle<()>,
+    session: Arc<Session>,
+}
+
+static FRAMES: OnceLock<Arc<FrameStore>> = OnceLock::new();
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+static LOG_INIT: OnceLock<()> = OnceLock::new();
+
+fn frames() -> &'static Arc<FrameStore> {
+    FRAMES.get_or_init(|| Arc::new(FrameStore::default()))
+}
+
+fn running() -> std::sync::MutexGuard<'static, Option<Running>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe fn cstr(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: 호출자가 NUL로 끝나는 유효한 문자열을 넘긴다.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+fn init_logging(data_dir: &std::path::Path) {
+    LOG_INIT.get_or_init(|| {
+        use tracing_subscriber::EnvFilter;
+        let filter = EnvFilter::try_from_env("MRDP_LOG").unwrap_or_else(|_| EnvFilter::new("info,ironrdp_server::encoder=error"));
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("mrdp.log"));
+        match file {
+            Ok(f) => {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_ansi(false)
+                    .with_writer(Mutex::new(f))
+                    .try_init();
+            }
+            Err(_) => {
+                let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+            }
+        }
+    });
+}
+
+/// 서버를 시작한다. 성공하면 0, 이미 실행 중이면 1, 설정 오류면 -1.
+///
+/// # Safety
+/// `config`와 그 안의 문자열 포인터는 호출 동안 유효해야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
+    if config.is_null() {
+        return -1;
+    }
+    // SAFETY: 위에서 null 확인
+    let c = unsafe { &*config };
+    let mut guard = running();
+    if guard.is_some() {
+        return 1;
+    }
+
+    // SAFETY: MrdpConfig 문서 참고
+    let (username, password, data_dir) = unsafe { (cstr(c.username), cstr(c.password), cstr(c.data_dir)) };
+    if username.is_empty() || password.is_empty() || data_dir.is_empty() {
+        return -1;
+    }
+    let data_dir = PathBuf::from(data_dir);
+    let _ = std::fs::create_dir_all(&data_dir);
+    init_logging(&data_dir);
+
+    let callbacks = Callbacks { ctx: c.ctx, on_ui: c.on_ui, on_state: c.on_state };
+    let keycfg = keymap::Config { right_alt_is_hangul: c.right_alt_is_hangul, ..keymap::Config::default() };
+    let session = Arc::new(Session::new(callbacks, keycfg));
+    let addr = SocketAddr::from(([0, 0, 0, 0], c.port));
+    let send_cursor_shape = c.send_cursor_shape;
+    clipboard_hub().set_enabled(c.clipboard_sync);
+    let clip_sink: clipboard::TextSink = {
+        let (ctx, cb) = (c.ctx as usize, c.on_clipboard);
+        Arc::new(move |text: String| {
+            if let (Some(f), Ok(cs)) = (cb, std::ffi::CString::new(text)) {
+                f(ctx as *mut c_void, cs.as_ptr());
+            }
+        })
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread_session = Arc::clone(&session);
+    let thread = std::thread::Builder::new()
+        .name("mrdp-server".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    error!("tokio runtime: {e}");
+                    thread_session.state(STATE_ERROR);
+                    return;
+                }
+            };
+            let result = rt.block_on(async {
+                let mut server = build_server(addr, &data_dir, Arc::clone(&thread_session), send_cursor_shape, clip_sink)
+                    .context("서버 구성 실패")?;
+                server.set_credentials(Some(Credentials { username, password, domain: None }));
+                let _ = tx.send(server.event_sender().clone());
+                info!(%addr, "listening");
+                thread_session.state(STATE_LISTENING);
+                server.run().await
+            });
+            if let Err(e) = result {
+                error!("server stopped: {e:#}");
+                thread_session.state(STATE_ERROR);
+            }
+        });
+    let Ok(thread) = thread else { return -1 };
+
+    match rx.recv() {
+        Ok(events) => {
+            *guard = Some(Running { events, thread, session });
+            0
+        }
+        Err(_) => {
+            // 시작 전에 실패함 (인증서 등). 로그 참고.
+            let _ = thread.join();
+            -1
+        }
+    }
+}
+
+fn build_server(
+    addr: SocketAddr,
+    data_dir: &std::path::Path,
+    session: Arc<Session>,
+    send_cursor_shape: bool,
+    clip_sink: clipboard::TextSink,
+) -> anyhow::Result<RdpServer> {
+    let identity = tls::load_or_create_identity(data_dir)?;
+    let acceptor = identity.make_acceptor()?;
+    let display = Display { store: Arc::clone(frames()), session: Arc::clone(&session), send_cursor_shape };
+    Ok(RdpServer::builder()
+        .with_addr(addr)
+        .with_hybrid(acceptor, identity.pub_key)
+        .with_input_handler(InputHandler(session))
+        .with_display_handler(display)
+        .with_cliprdr_factory(Some(Box::new(clipboard::Factory { hub: Arc::clone(clipboard_hub()), sink: clip_sink })))
+        .build())
+}
+
+/// 서버를 멈춘다.
+#[no_mangle]
+pub extern "C" fn mrdp_stop() {
+    let r = running().take();
+    if let Some(r) = r {
+        r.session.release_all();
+        let _ = r.events.send(ServerEvent::Quit("stop".into()));
+        let _ = r.thread.join();
+    }
+}
+
+/// 접속 계정을 바꾼다 (다음 접속부터 적용).
+///
+/// # Safety
+/// 문자열 포인터는 호출 동안 유효해야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_set_credentials(username: *const c_char, password: *const c_char) {
+    // SAFETY: 위 문서 참고
+    let (username, password) = unsafe { (cstr(username), cstr(password)) };
+    if let Some(r) = running().as_ref() {
+        let _ = r.events.send(ServerEvent::SetCredentials(Credentials { username, password, domain: None }));
+    }
+}
+
+/// 최신 화면 프레임 (BGRA). 서버가 멈춰 있어도 호출해도 된다.
+///
+/// # Safety
+/// `bgra`는 `stride * height` 바이트 이상 읽을 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_push_frame(bgra: *const u8, width: u32, height: u32, stride: u32) {
+    let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else { return };
+    if bgra.is_null() || w == 0 || h == 0 || (stride as usize) < usize::from(w) * 4 {
+        return;
+    }
+    let len = stride as usize * usize::from(h);
+    // SAFETY: 위 문서 참고
+    let data = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(bgra, len) });
+    frames().push_frame(Frame { width: w, height: h, stride: stride as usize, data });
+}
+
+/// Mac 화면 크기 (포인트). 캡처는 접속 중에만 돌기 때문에 접속 협상 때 쓸 크기를 미리 알려 준다.
+#[no_mangle]
+pub extern "C" fn mrdp_set_desktop_size(width: u32, height: u32) {
+    if let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) {
+        if width > 0 && height > 0 {
+            frames().set_size_hint(ironrdp_server::DesktopSize { width, height });
+        }
+    }
+}
+
+/// 화면 배율 (Retina = 2.0). 큰 클라이언트 창에는 이 배율까지 실제 픽셀로 보낸다.
+#[no_mangle]
+pub extern "C" fn mrdp_set_backing_scale(scale: f64) {
+    if scale.is_finite() && scale >= 1.0 {
+        frames().set_backing_scale(scale);
+    }
+}
+
+/// 지금 캡처해서 보내야 할 화면 크기 (클라이언트 창에 맞춘 크기). 모르면 0을 돌려준다.
+///
+/// # Safety
+/// `width`, `height`는 쓸 수 있는 포인터여야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_output_size(width: *mut u32, height: *mut u32) {
+    let (w, h) = frames().output().map(|(s, _, _)| (u32::from(s.width), u32::from(s.height))).unwrap_or((0, 0));
+    // SAFETY: 위 문서 참고
+    unsafe {
+        if !width.is_null() { *width = w; }
+        if !height.is_null() { *height = h; }
+    }
+}
+
+/// 현재 마우스 커서 모양 (BGRA, 위→아래).
+///
+/// # Safety
+/// `bgra`는 `width * height * 4` 바이트 이상 읽을 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_push_cursor(bgra: *const u8, width: u32, height: u32, hot_x: u32, hot_y: u32) {
+    let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else { return };
+    if bgra.is_null() || w == 0 || h == 0 {
+        return;
+    }
+    let len = usize::from(w) * usize::from(h) * 4;
+    // SAFETY: 위 문서 참고
+    let bgra = unsafe { std::slice::from_raw_parts(bgra, len) }.to_vec();
+    frames().push_cursor(Cursor {
+        width: w,
+        height: h,
+        hot_x: u16::try_from(hot_x).unwrap_or(0).min(w - 1),
+        hot_y: u16::try_from(hot_y).unwrap_or(0).min(h - 1),
+        bgra,
+    });
+}
+
+/// 맨 앞 앱의 번들 ID (터미널 모드 판단용)
+///
+/// # Safety
+/// `bundle_id`는 NUL로 끝나는 유효한 문자열이어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_set_frontmost_app(bundle_id: *const c_char) {
+    // SAFETY: 위 문서 참고
+    let id = unsafe { cstr(bundle_id) };
+    if let Some(r) = running().as_ref() {
+        r.session.set_frontmost_app(&id);
+    }
+}
+
+/// 터미널 모드를 쓸 앱 목록 (쉼표로 구분한 번들 ID)
+///
+/// # Safety
+/// `csv`는 NUL로 끝나는 유효한 문자열이어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_set_terminal_apps(csv: *const c_char) {
+    // SAFETY: 위 문서 참고
+    let csv = unsafe { cstr(csv) };
+    let apps = csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    if let Some(r) = running().as_ref() {
+        r.session.set_terminal_apps(apps);
+    }
+}
+
+/// TLS 인증서 SHA-256 지문 (첫 접속 때 mstsc 경고 창의 지문과 비교용). 버퍼에 쓰고 길이를 돌려준다.
+///
+/// # Safety
+/// `data_dir`는 유효한 문자열, `out`은 `cap` 바이트 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_cert_fingerprint(data_dir: *const c_char, out: *mut c_char, cap: usize) -> usize {
+    // SAFETY: 위 문서 참고
+    let dir = PathBuf::from(unsafe { cstr(data_dir) });
+    let Ok(fp) = tls::fingerprint(&dir) else { return 0 };
+    let bytes = fp.as_bytes();
+    if out.is_null() || cap <= bytes.len() {
+        return 0;
+    }
+    // SAFETY: cap 확인 완료
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), bytes.len());
+        *out.add(bytes.len()) = 0;
+    }
+    bytes.len()
+}
+
+/// 비밀번호 대신 저장할 NT 해시 문자열 (`$NTLM$:<32자리 hex>`).
+/// sspi는 이 형식을 받으면 평문 비밀번호 없이 NLA 인증을 한다.
+pub fn nt_hash_secret(password: &str) -> String {
+    use md4::{Digest, Md4};
+    let utf16: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let hash = Md4::digest(&utf16);
+    let hex: String = hash.iter().map(|b| format!("{b:02X}")).collect();
+    format!("$NTLM$:{hex}")
+}
+
+/// `nt_hash_secret`의 C 버전. 쓴 바이트 수를 돌려준다 (실패 시 0).
+///
+/// # Safety
+/// `password`는 NUL로 끝나는 문자열, `out`은 `cap` 바이트 이상 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_nt_hash(password: *const c_char, out: *mut c_char, cap: usize) -> usize {
+    // SAFETY: 위 문서 참고
+    let secret = nt_hash_secret(&unsafe { cstr(password) });
+    let bytes = secret.as_bytes();
+    if out.is_null() || cap <= bytes.len() {
+        return 0;
+    }
+    // SAFETY: cap 확인 완료
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), bytes.len());
+        *out.add(bytes.len()) = 0;
+    }
+    bytes.len()
+}
+
+#[cfg(test)]
+mod hash_tests {
+    #[test]
+    fn nt_hash_known_value() {
+        // 잘 알려진 값: NT("password") = 8846F7EAEE8FB117AD06BDD830B7586C
+        assert_eq!(super::nt_hash_secret("password"), "$NTLM$:8846F7EAEE8FB117AD06BDD830B7586C");
+    }
+}
+
+/// Swift 쪽 메시지를 같은 로그 파일(mrdp.log)에 남긴다.
+///
+/// # Safety
+/// `message`는 NUL로 끝나는 문자열이어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_log(message: *const c_char) {
+    // SAFETY: 위 문서 참고
+    let m = unsafe { cstr(message) };
+    tracing::info!(target: "app", "{m}");
+}

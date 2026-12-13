@@ -1,0 +1,288 @@
+import AppKit
+import CMRDPCore
+import IOKit.pwr_mgt
+
+/// 서버 코어(Rust)와 macOS 기능(캡처, 커서, 한/영, Caps Lock, 잠자기 방지)을 묶는다.
+@MainActor
+final class ServerController {
+    enum State: Equatable {
+        case stopped
+        case needsAccount
+        case listening
+        case connected
+        case error(String)
+    }
+
+    private(set) var state: State = .stopped {
+        didSet { onStateChange?(state) }
+    }
+    var onStateChange: ((State) -> Void)?
+
+    private let capturer = ScreenCapturer()
+    private let cursor = CursorWatcher()
+    private var systemSleepAssertion: IOPMAssertionID = 0
+    private var displaySleepAssertion: IOPMAssertionID = 0
+    private var observers: [NSObjectProtocol] = []
+
+    let port: UInt16 = 3389
+
+    static var dataDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("M_RDP", isDirectory: true)
+    }
+
+    static var logURL: URL { dataDir.appendingPathComponent("mrdp.log") }
+
+    // MARK: 설정 (UserDefaults)
+
+    static var rightAltIsHangul: Bool {
+        get { UserDefaults.standard.object(forKey: "rightAltIsHangul") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "rightAltIsHangul") }
+    }
+
+    static var clipboardSync: Bool {
+        get { UserDefaults.standard.object(forKey: "clipboardSync") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "clipboardSync"); mrdp_set_clipboard_sync(newValue) }
+    }
+
+    /// 서버가 켜져 있는 동안 Mac이 저절로 잠자지 않게 한다
+    static var preventSleep: Bool {
+        get { UserDefaults.standard.object(forKey: "preventSleep") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "preventSleep") }
+    }
+
+    /// 접속이 없어도 화면을 켜 둔다 (화면이 꺼지면 잠기면서 원격 화면이 잠금 화면이 됨)
+    static var keepDisplayOn: Bool {
+        get { UserDefaults.standard.object(forKey: "keepDisplayOn") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "keepDisplayOn") }
+    }
+
+    private let clipboard = ClipboardSync()
+
+    static var sendCursorShape: Bool {
+        get { UserDefaults.standard.object(forKey: "sendCursorShape") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "sendCursorShape") }
+    }
+
+    // MARK: 시작 / 정지
+
+    func start() {
+        guard state == .stopped || state == .needsAccount || isError else { return }
+        guard let password = Account.secret, !password.isEmpty else {
+            state = .needsAccount
+            return
+        }
+        try? FileManager.default.createDirectory(at: Self.dataDir, withIntermediateDirectories: true)
+
+        let size = ScreenCapturer.mainDisplaySize()
+        mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
+        mrdp_set_backing_scale(ScreenCapturer.mainDisplayScale())
+
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let rc: Int32 = Account.username.withCString { user in
+            password.withCString { pass in
+                Self.dataDir.path.withCString { dir in
+                    var cfg = MrdpConfig(
+                        port: port,
+                        username: user,
+                        password: pass,
+                        data_dir: dir,
+                        send_cursor_shape: Self.sendCursorShape,
+                        right_alt_is_hangul: Self.rightAltIsHangul,
+                        ctx: ctx,
+                        on_ui: { ctx, req in
+                            guard let ctx else { return }
+                            let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
+                            DispatchQueue.main.async { MainActor.assumeIsolated { me.handleUI(req) } }
+                        },
+                        on_state: { ctx, st in
+                            guard let ctx else { return }
+                            let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
+                            DispatchQueue.main.async { MainActor.assumeIsolated { me.handleState(st) } }
+                        },
+                        on_clipboard: { ctx, text in
+                            guard let ctx, let text else { return }
+                            let s = String(cString: text)
+                            let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
+                            DispatchQueue.main.async { MainActor.assumeIsolated { me.clipboard.setFromRemote(s) } }
+                        },
+                        clipboard_sync: Self.clipboardSync
+                    )
+                    return mrdp_start(&cfg)
+                }
+            }
+        }
+        if rc == 0 || rc == 1 {
+            state = .listening
+            installObservers()
+            applyPowerSettings()
+        } else {
+            state = .error("서버를 시작하지 못했습니다. 로그를 확인하세요.")
+        }
+    }
+
+    func stop() {
+        removeObservers()
+        mrdp_stop()
+        Task { await capturer.stop() }
+        cursor.stop()
+        clipboard.stop()
+        preventDisplaySleep(false)
+        preventSystemSleep(false)
+        state = .stopped
+    }
+
+    func restart() {
+        stop()
+        start()
+    }
+
+    func updateCredentials() {
+        guard let pw = Account.secret else { return }
+        if state == .listening || state == .connected {
+            Account.username.withCString { u in pw.withCString { p in mrdp_set_credentials(u, p) } }
+        } else {
+            start()
+        }
+    }
+
+    var certFingerprint: String? {
+        var buf = [CChar](repeating: 0, count: 128)
+        let n = Self.dataDir.path.withCString { mrdp_cert_fingerprint($0, &buf, buf.count) }
+        return n > 0 ? String(cString: buf) : nil
+    }
+
+    private var isError: Bool {
+        if case .error = state { return true }
+        return false
+    }
+
+    // MARK: 코어 콜백
+
+    private func handleUI(_ request: Int32) {
+        switch request {
+        case MRDP_UI_TOGGLE_INPUT_SOURCE:
+            let before = InputSourceSwitcher.currentSourceID() ?? "?"
+            let result = InputSourceSwitcher.toggle()
+            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
+            // 바로 읽으면 아직 안 바뀐 값이 나올 수 있어서 잠시 뒤 실제 상태도 남긴다.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                let after = InputSourceSwitcher.currentSourceID() ?? "?"
+                Self.log("한/영 전환: \(before) → 요청 \(result ?? "실패") → 현재 \(after) (앞 앱 \(front))")
+            }
+        case MRDP_UI_TOGGLE_CAPS_LOCK:
+            KeyboardState.toggleCapsLock()
+        case MRDP_UI_CAPS_LOCK_OFF:
+            KeyboardState.setCapsLock(false)
+        default:
+            break
+        }
+    }
+
+    static func log(_ message: String) {
+        message.withCString { mrdp_log($0) }
+    }
+
+    private func handleState(_ st: Int32) {
+        switch st {
+        case MRDP_STATE_CONNECTED:
+            state = .connected
+            sendFrontmostApp()
+            capturer.showsCursor = !Self.sendCursorShape
+            Task {
+                do {
+                    try await capturer.start()
+                } catch {
+                    NSLog("M_RDP: capture start failed: \(error.localizedDescription)")
+                }
+            }
+            if Self.sendCursorShape { cursor.start() }
+            if Self.clipboardSync { clipboard.start() }
+            applyPowerSettings()
+        case MRDP_STATE_LISTENING:
+            if state != .stopped { state = .listening }
+            Task { await capturer.stop() }
+            cursor.stop()
+            clipboard.stop()
+            applyPowerSettings()
+        case MRDP_STATE_ERROR:
+            state = .error("서버 오류 (포트 \(port)가 이미 사용 중일 수 있습니다). 로그를 확인하세요.")
+            Task { await capturer.stop() }
+            cursor.stop()
+        default:
+            break
+        }
+    }
+
+    // MARK: 관찰자
+
+    private func installObservers() {
+        guard observers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        observers.append(ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil,
+                                        queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sendFrontmostApp() }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.screenChanged() }
+        })
+    }
+
+    private func removeObservers() {
+        for o in observers {
+            NSWorkspace.shared.notificationCenter.removeObserver(o)
+            NotificationCenter.default.removeObserver(o)
+        }
+        observers.removeAll()
+    }
+
+    private func sendFrontmostApp() {
+        let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        id.withCString { mrdp_set_frontmost_app($0) }
+    }
+
+    /// 해상도가 바뀌면 캡처를 새 크기로 다시 시작한다 (코어가 Windows 쪽에 Resize를 보낸다).
+    private func screenChanged() {
+        let size = ScreenCapturer.mainDisplaySize()
+        mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
+        mrdp_set_backing_scale(ScreenCapturer.mainDisplayScale())
+        guard state == .connected else { return }
+        Task { try? await capturer.restart() }
+    }
+
+    // MARK: 잠자기 방지 (PLAN.md 7.1)
+
+    /// 잠자기·화면 꺼짐 방지를 현재 설정과 상태에 맞춘다.
+    func applyPowerSettings() {
+        let running = state == .listening || state == .connected
+        preventSystemSleep(running && Self.preventSleep)
+        preventDisplaySleep(state == .connected || (running && Self.keepDisplayOn))
+    }
+
+    func setClipboardSync(_ on: Bool) {
+        Self.clipboardSync = on
+        if on && state == .connected { clipboard.start() } else if !on { clipboard.stop() }
+    }
+
+    private func preventSystemSleep(_ on: Bool) {
+        setAssertion(&systemSleepAssertion, on: on, type: kIOPMAssertionTypePreventUserIdleSystemSleep,
+                     reason: "M_RDP 원격 접속 대기 중")
+    }
+
+    private func preventDisplaySleep(_ on: Bool) {
+        setAssertion(&displaySleepAssertion, on: on, type: kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                     reason: "M_RDP 원격 접속 사용 중")
+    }
+
+    private func setAssertion(_ id: inout IOPMAssertionID, on: Bool, type: String, reason: String) {
+        if on, id == 0 {
+            IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                        reason as CFString, &id)
+        } else if !on, id != 0 {
+            IOPMAssertionRelease(id)
+            id = 0
+        }
+    }
+}

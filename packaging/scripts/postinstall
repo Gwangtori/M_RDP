@@ -1,0 +1,11 @@
+#!/bin/bash
+# 설치가 끝나면 현재 로그인한 사용자 세션에서 M_RDP를 실행한다.
+# (설치 스크립트는 root로 돌기 때문에, 사용자로 바꿔서 실행해야 메뉴바에 뜨고 권한 요청이 보인다)
+APP="/Applications/M_RDP.app"
+CONSOLE_USER="$(stat -f %Su /dev/console)"
+
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
+  USER_ID="$(id -u "$CONSOLE_USER")"
+  launchctl asuser "$USER_ID" sudo -u "$CONSOLE_USER" /usr/bin/open "$APP" || true
+fi
+exit 0

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5E93FF"/>
+      <stop offset="1" stop-color="#2D47D8"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#16246B"/>
+      <stop offset="1" stop-color="#0B1440"/>
+    </linearGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#DCE5FF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 바닥 그림자 -->
+  <rect x="108" y="120" width="808" height="808" rx="182" fill="#000000" fill-opacity="0.18"/>
+  <!-- 배경 (macOS 아이콘 격자: 824 정사각, 둥근 모서리) -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#gloss)"/>
+
+  <!-- 모니터 -->
+  <rect x="222" y="282" width="580" height="384" rx="40" fill="url(#frame)"/>
+  <rect x="252" y="312" width="520" height="324" rx="20" fill="url(#screen)"/>
+  <!-- 받침 -->
+  <path d="M462 666 L562 666 L578 736 L446 736 Z" fill="#DCE5FF"/>
+  <rect x="382" y="730" width="260" height="32" rx="16" fill="url(#frame)"/>
+
+  <!-- 원격 신호: 커서 끝에서 퍼져 나감 -->
+  <g fill="none" stroke="#6FA4FF" stroke-linecap="round">
+    <path d="M412 432 A 60 60 0 0 1 472 372" stroke-width="22"/>
+    <path d="M362 432 A 110 110 0 0 1 472 322" stroke-width="22" stroke-opacity="0.55"/>
+  </g>
+
+  <!-- 마우스 커서 (끝점 472,432) -->
+  <path d="M472 432 L472 604 L514 563 L543 629 L575 615 L546 550 L604 550 Z"
+        fill="#FFFFFF" stroke="#0B1440" stroke-width="12" stroke-linejoin="round"/>
+</svg>
+

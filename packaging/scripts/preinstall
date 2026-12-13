@@ -1,0 +1,5 @@
+#!/bin/bash
+# 업데이트 설치 시 실행 중인 M_RDP를 먼저 종료한다.
+pkill -x MRDP 2>/dev/null || true
+pkill -x mrdp-core 2>/dev/null || true
+exit 0
