@@ -94,6 +94,13 @@ final class Updater {
 
             status = .installing(version: version)
             ServerController.log("업데이트 설치 시작: \(version)")
+            // 먼저 암호 없이 앱만 바꿔 끼운다. 안 되면 설치 프로그램(암호 필요)으로.
+            do {
+                try await Self.replaceInPlace(pkg: pkg, version: version)
+                return
+            } catch {
+                ServerController.log("암호 없는 업데이트 실패, 설치 프로그램으로: \(error.localizedDescription)")
+            }
             // 설치 스크립트가 이 앱을 끄고 새 버전을 띄운다. 암호 창에서 취소하면 그대로 남는다.
             let ok = try await Self.runInstaller(pkg: pkg, version: version)
             if !ok {
@@ -111,6 +118,65 @@ final class Updater {
     // MARK: 도우미
 
     /// 받은 파일이 M_RDP 설치 패키지인지 확인한다 (다른 패키지가 설치되지 않도록).
+    /// 암호 없이 업데이트: 설치 파일을 풀어 새 앱을 /Applications에 복사하고 이름만 바꿔 끼운다.
+    /// /Applications는 관리자 그룹이 쓸 수 있어서 이름 바꾸기는 암호 없이 된다 (예전 앱이 root 소유여도).
+    private static func replaceInPlace(pkg: URL, version: String) async throws {
+        let fm = FileManager.default
+        let apps = URL(fileURLWithPath: "/Applications")
+        let current = apps.appendingPathComponent("M_RDP.app")
+        guard Bundle.main.bundleURL.standardizedFileURL == current.standardizedFileURL else {
+            throw msg("/Applications에서 실행 중이 아님")
+        }
+        let work = fm.temporaryDirectory.appendingPathComponent("M_RDP-update-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: work) }
+        let ex = try await run("/usr/sbin/pkgutil", ["--expand-full", pkg.path, work.path])
+        guard ex.status == 0 else { throw msg("설치 파일 풀기 실패") }
+        let found = fm.enumerator(at: work, includingPropertiesForKeys: nil)?
+            .compactMap { $0 as? URL }
+            .first { $0.lastPathComponent == "M_RDP.app" && $0.path.contains("/Payload/") }
+        guard let newApp = found else { throw msg("설치 파일에 앱이 없음") }
+        let sig = try await run("/usr/bin/codesign", ["--verify", "--strict", newApp.path])
+        guard sig.status == 0 else { throw msg("새 앱 서명 확인 실패") }
+
+        let staged = apps.appendingPathComponent(".M_RDP-\(version)-new.app")
+        let old = apps.appendingPathComponent(".M_RDP-old-\(Int(Date().timeIntervalSince1970)).app")
+        try? fm.removeItem(at: staged)
+        let cp = try await run("/usr/bin/ditto", [newApp.path, staged.path])
+        guard cp.status == 0 else { try? fm.removeItem(at: staged); throw msg("새 앱 복사 실패") }
+        do {
+            try fm.moveItem(at: current, to: old)
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw error
+        }
+        do {
+            try fm.moveItem(at: staged, to: current)
+        } catch {
+            try? fm.moveItem(at: old, to: current)
+            try? fm.removeItem(at: staged)
+            throw error
+        }
+        // 예전 앱은 지운다 (root 소유라 못 지우면 숨김 이름으로 남고, 다음 설치 때 지워진다)
+        try? fm.removeItem(at: old)
+        cleanupOldCopies()
+        ServerController.log("업데이트 완료(암호 없이): \(version), 다시 실행")
+        // 이 앱이 꺼진 뒤 새 앱을 띄운다
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1.5; /usr/bin/open \"$0\"", current.path]
+        try p.run()
+        await MainActor.run { NSApp.terminate(nil) }
+    }
+
+    /// 예전 업데이트에서 남은 숨김 앱 지우기 (지울 수 있는 것만)
+    static func cleanupOldCopies() {
+        let fm = FileManager.default
+        let apps = URL(fileURLWithPath: "/Applications")
+        for name in (try? fm.contentsOfDirectory(atPath: apps.path)) ?? [] where name.hasPrefix(".M_RDP-") {
+            try? fm.removeItem(at: apps.appendingPathComponent(name))
+        }
+    }
+
     private static func verify(_ pkg: URL) async throws {
         let out = try await run("/usr/sbin/pkgutil", ["--payload-files", pkg.path])
         guard out.status == 0, out.text.contains("M_RDP.app/Contents/MacOS/MRDP") else {

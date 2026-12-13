@@ -31,6 +31,10 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return w > 0 && h > 0 ? (Int(w), Int(h)) : nil
     }
 
+    /// SCStreamConfiguration.backgroundColor는 색을 붙잡아 두지 않는다(assign). 임시 색을 넣으면
+    /// 이미 해제된 색을 읽다가 앱이 죽는다 (0.2.15). 앱이 사는 동안 남는 색을 쓴다.
+    private static let black = CGColor(gray: 0, alpha: 1)
+
     /// 보낼 화면 안에서 Mac 화면이 놓일 자리
     static func contentRect() -> CGRect? {
         var x: UInt32 = 0, y: UInt32 = 0, w: UInt32 = 0, h: UInt32 = 0
@@ -62,7 +66,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         // 클라이언트 창과 같은 크기의 화면 가운데에 Mac 화면을 두고 나머지는 검게 채운다.
         if let r = Self.contentRect(), r.width < CGFloat(out.width) || r.height < CGFloat(out.height) {
             cfg.destinationRect = r
-            cfg.backgroundColor = CGColor(gray: 0, alpha: 1)
+            cfg.backgroundColor = Self.black
         }
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = CGColorSpace.sRGB
