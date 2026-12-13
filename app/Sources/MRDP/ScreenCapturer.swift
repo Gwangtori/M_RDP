@@ -11,6 +11,24 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let queue = DispatchQueue(label: "mrdp.capture", qos: .userInteractive)
     private(set) var isRunning = false
     var showsCursor = false
+    private var startedSize: (Int, Int)?
+    private var watch: Timer?
+
+    /// 클라이언트 창 크기가 바뀌면(모바일 회전 등) 새 크기로 다시 캡처한다.
+    @MainActor func watchOutputSize() {
+        watch?.invalidate()
+        watch = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, self.isRunning, let o = Self.outputSize(), let s = self.startedSize,
+                  o.width != s.0 || o.height != s.1 else { return }
+            self.startedSize = (o.width, o.height)
+            Task { try? await self.restart() }
+        }
+    }
+
+    @MainActor func stopWatching() {
+        watch?.invalidate()
+        watch = nil
+    }
 
     /// 주 디스플레이의 논리 크기 (포인트)
     static func mainDisplaySize() -> (width: Int, height: Int) {
@@ -62,6 +80,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let out = Self.outputSize() ?? (display.width, display.height)
         cfg.width = out.width
         cfg.height = out.height
+        startedSize = (out.width, out.height)
         cfg.scalesToFit = true
         // 클라이언트 창과 같은 크기의 화면 가운데에 Mac 화면을 두고 나머지는 검게 채운다.
         if let r = Self.contentRect(), r.width < CGFloat(out.width) || r.height < CGFloat(out.height) {

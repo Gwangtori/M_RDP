@@ -1815,6 +1815,7 @@ dependencies = [
  "ironrdp-blocking",
  "ironrdp-cliprdr",
  "ironrdp-core",
+ "ironrdp-displaycontrol",
  "ironrdp-server",
  "md4",
  "sspi",

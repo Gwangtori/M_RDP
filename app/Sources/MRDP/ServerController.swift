@@ -67,8 +67,10 @@ final class ServerController {
     private let clipboard = ClipboardSync()
 
     static var sendCursorShape: Bool {
-        get { UserDefaults.standard.object(forKey: "sendCursorShape") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "sendCursorShape") }
+        // 기본 꺼짐: 커서를 화면에 그려 보낸다. 모바일 RDP 앱은 서버가 보낸 커서 모양을 그리지 않아
+        // 커서가 안 보였다. 켜면 mstsc에서 커서가 더 부드럽다.
+        get { UserDefaults.standard.object(forKey: "sendCursorShape.v2") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "sendCursorShape.v2") }
     }
 
     // MARK: 시작 / 정지
@@ -221,11 +223,13 @@ final class ServerController {
                     NSLog("M_RDP: capture start failed: \(error.localizedDescription)")
                 }
             }
+            capturer.watchOutputSize()
             if Self.sendCursorShape { cursor.start() }
             if Self.clipboardSync { clipboard.start() }
             applyPowerSettings()
         case MRDP_STATE_LISTENING:
             if state != .stopped { state = .listening }
+            capturer.stopWatching()
             Task { await capturer.stop() }
             cursor.stop()
             clipboard.stop()

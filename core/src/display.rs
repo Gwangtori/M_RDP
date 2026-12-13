@@ -250,6 +250,17 @@ impl RdpServerDisplay for Display {
         DEFAULT_SIZE
     }
 
+    /// 클라이언트 창 크기가 바뀜 (모바일 회전, mstsc 창 크기 조절). 앱이 보고 캡처 크기를 바꾼다.
+    fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
+        let m = layout.monitors().iter().find(|m| m.is_primary()).or_else(|| layout.monitors().first());
+        if let Some(m) = m {
+            let (w, h) = m.dimensions();
+            let size = DesktopSize { width: w.clamp(200, 8192) as u16, height: h.clamp(200, 8192) as u16 };
+            tracing::info!(?size, "client layout changed");
+            self.store.set_client_size(Some(size));
+        }
+    }
+
     async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
         self.session.on_connected();
         let size = self.store.output().map(|l| l.size).or_else(|| self.store.current_size()).unwrap_or(DEFAULT_SIZE);
