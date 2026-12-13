@@ -26,9 +26,13 @@ final class CursorWatcher {
         let image = cursor.image
         let size = image.size
         // 화면을 줄이거나 키워서 보내면 커서도 같은 비율로 맞춘다.
-        let k = ScreenCapturer.outputScale
-        let w = max(1, min(Int((size.width * k).rounded()), 128))
-        let h = max(1, min(Int((size.height * k).rounded()), 128))
+        // RDP 클라이언트(mstsc)는 큰 커서 지원을 협상하지 않으면 32x32보다 큰 커서를 무시한다
+        // (커서가 사라짐). 화면 배율에 맞추되 32x32 안에 들어가게 줄인다.
+        var k = ScreenCapturer.outputScale
+        let longest = max(size.width, size.height) * k
+        if longest > 32 { k *= 32 / longest }
+        let w = max(1, min(Int((size.width * k).rounded()), 32))
+        let h = max(1, min(Int((size.height * k).rounded()), 32))
         guard let bgra = rasterize(image, width: w, height: h) else { return }
 
         var hasher = Hasher()

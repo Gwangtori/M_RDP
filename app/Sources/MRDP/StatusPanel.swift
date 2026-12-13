@@ -262,7 +262,7 @@ struct StatusPanelView: View {
                           isOn: model.binding(\.sendCursorShape, model.onCursorShape))
                 rowDivider
                 ToggleRow(icon: "rectangle.dashed", tint: .green, title: "Mac 해상도를 접속 창에 맞추기",
-                          detail: "접속 중엔 1:1로 선명하게, 끊으면 원래대로",
+                          detail: "끄면 Mac 해상도는 그대로 두고 화면을 창에 맞춤",
                           isOn: model.binding(\.matchResolution, model.onMatchResolution))
                 rowDivider
                 ToggleRow(icon: "doc.on.clipboard", tint: .teal, title: "클립보드 공유",

@@ -51,19 +51,25 @@ pub struct FrameStore {
     size_hint: Mutex<Option<DesktopSize>>,
     /// 접속한 클라이언트 창 크기
     client_size: Mutex<Option<DesktopSize>>,
+    /// 화면 배율 (Retina = 2)
+    backing_scale: Mutex<Option<f64>>,
     /// Mac 주 화면이 지원하는 해상도들 (포인트)
     modes: Mutex<Vec<DesktopSize>>,
     /// 접속하는 동안 Mac 해상도를 클라이언트 창에 맞춰 바꾼다
     match_mode: Mutex<bool>,
 }
 
-/// 보낼 화면 크기 (Mac 해상도를 바꾸지 않을 때): 비율을 지키며 클라이언트 창 안에 들어가게 줄인다.
-/// 키우지는 않는다(Mac 화면 그대로가 가장 선명함). 너비는 8의 배수 — mstsc는 너비가 4의 배수가
+/// Mac 화면을 클라이언트 창에 꽉 차게 넣을 크기 (비율 유지). Retina 원본 픽셀이 있으니
+/// `max_scale`(화면 배율)까지는 키워도 선명하다. 너비는 8의 배수 — mstsc는 너비가 4의 배수가
 /// 아니면 줄 단위가 어긋나 화면이 비뚤어진다.
-pub fn fit_size(points: DesktopSize, client: DesktopSize) -> DesktopSize {
+pub fn fit_size(points: DesktopSize, client: DesktopSize, max_scale: f64) -> DesktopSize {
     let (pw, ph) = (f64::from(points.width), f64::from(points.height));
     let (cw, ch) = (f64::from(client.width), f64::from(client.height));
-    let s = if pw <= 0.0 || ph <= 0.0 || cw <= 0.0 || ch <= 0.0 { 1.0 } else { (cw / pw).min(ch / ph).min(1.0) };
+    let s = if pw <= 0.0 || ph <= 0.0 || cw <= 0.0 || ch <= 0.0 {
+        1.0
+    } else {
+        (cw / pw).min(ch / ph).min(max_scale.max(1.0))
+    };
     DesktopSize {
         width: (((pw * s).floor() as u32) & !7).clamp(8, 8192) as u16,
         height: (((ph * s).floor() as u32) & !1).clamp(2, 8192) as u16,
@@ -75,7 +81,8 @@ pub fn best_mode(modes: &[DesktopSize], client: DesktopSize) -> Option<DesktopSi
     modes
         .iter()
         .copied()
-        .filter(|m| m.width % 8 == 0 && m.width <= client.width && m.height <= client.height)
+        // 너무 작은 해상도로는 바꾸지 않는다 (작은 창이면 대신 화면을 줄여서 보냄)
+        .filter(|m| m.width % 8 == 0 && m.width >= 1280 && m.width <= client.width && m.height <= client.height)
         .max_by_key(|m| u32::from(m.width) * u32::from(m.height))
 }
 
@@ -121,7 +128,9 @@ impl FrameStore {
         *self.size_hint.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn set_backing_scale(&self, _scale: f64) {}
+    pub fn set_backing_scale(&self, scale: f64) {
+        *self.backing_scale.lock().unwrap_or_else(|e| e.into_inner()) = Some(scale);
+    }
 
     pub fn set_client_size(&self, size: Option<DesktopSize>) {
         *self.client_size.lock().unwrap_or_else(|e| e.into_inner()) = size;
@@ -150,7 +159,10 @@ impl FrameStore {
         let client = *self.client_size.lock().unwrap_or_else(|e| e.into_inner());
         let content = match (self.wanted_mode(), client) {
             (Some(m), _) => m,
-            (None, Some(c)) => fit_size(points, c),
+            (None, Some(c)) => {
+                let scale = self.backing_scale.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(1.0);
+                fit_size(points, c, scale)
+            }
             (None, None) => points,
         };
         // 화면 크기는 클라이언트 창과 똑같이 하고, Mac 화면은 가운데에 둔다(나머지는 검정).
@@ -358,12 +370,17 @@ mod tests {
     fn d(width: u16, height: u16) -> DesktopSize { DesktopSize { width, height } }
 
     #[test]
-    fn fit_never_upscales_and_width_is_multiple_of_8() {
+    fn fit_fills_window_and_width_is_multiple_of_8() {
         // 실제 사례: Mac 1800x1169, mstsc 1920x1080 → 예전엔 1662(4의 배수 아님)
-        let o = fit_size(d(1800, 1169), d(1920, 1080));
+        let o = fit_size(d(1800, 1169), d(1920, 1080), 2.0);
         assert!(o.width <= 1920 && o.height <= 1080);
         assert_eq!(o.width % 8, 0);
-        assert_eq!(fit_size(d(1512, 982), d(2560, 1440)), d(1512, 982));
+        // 큰 창: Retina 픽셀로 꽉 채움
+        let o = fit_size(d(1800, 1169), d(2560, 1440), 2.0);
+        assert_eq!(o.height, 1440 - (1440 % 2));
+        // 좁은 세로 창 (실제 로그 1080x1196): Mac 해상도를 바꾸지 않고 줄여서 넣음
+        let o = fit_size(d(1800, 1169), d(1080, 1196), 2.0);
+        assert!(o.width <= 1080 && o.width >= 1072);
     }
 
     #[test]
@@ -372,6 +389,7 @@ mod tests {
         assert_eq!(best_mode(&modes, d(1920, 1080)), Some(d(1512, 982)));
         assert_eq!(best_mode(&modes, d(2560, 1440)), Some(d(1920, 1200)));
         assert_eq!(best_mode(&modes, d(800, 600)), None);
+        assert_eq!(best_mode(&[d(1024, 665), d(1800, 1169)], d(1080, 1196)), None, "작은 해상도로는 안 바꿈");
     }
 
     #[test]
@@ -393,6 +411,7 @@ mod tests {
         // 해상도를 안 바꿀 때: 줄여서 가운데
         s.set_match_mode(false);
         s.set_size_hint(d(1800, 1169));
+        s.set_backing_scale(2.0);
         s.set_client_size(Some(d(1920, 1080)));
         let l = s.output().unwrap();
         assert_eq!(l.size, d(1920, 1080));

@@ -45,10 +45,11 @@ final class ServerController {
         set { UserDefaults.standard.set(newValue, forKey: "clipboardSync"); mrdp_set_clipboard_sync(newValue) }
     }
 
-    /// 접속하는 동안 Mac 해상도를 Windows 창에 맞춘다 (선명하게 1:1)
+    /// 접속하는 동안 Mac 해상도를 Windows 창에 맞춘다 (기본 꺼짐: Mac 해상도는 건드리지 않고
+    /// 화면을 창에 맞게 늘리거나 줄여 보낸다)
     static var matchResolution: Bool {
-        get { UserDefaults.standard.object(forKey: "matchResolution") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "matchResolution") }
+        get { UserDefaults.standard.object(forKey: "matchResolution.v2") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "matchResolution.v2") }
     }
 
     /// 서버가 켜져 있는 동안 Mac이 저절로 잠자지 않게 한다
