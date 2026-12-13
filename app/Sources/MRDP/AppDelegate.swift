@@ -111,6 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateIcon()
             self?.panel.fitSize()
         }
+        model.onMatchResolution = { [weak self] on in
+            self?.server.setMatchResolution(on)
+        }
         model.onClipboard = { [weak self] on in
             self?.server.setClipboardSync(on)
         }

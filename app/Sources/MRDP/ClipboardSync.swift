@@ -13,6 +13,7 @@ final class ClipboardSync {
 
     func start() {
         guard timer == nil else { return }
+        ServerController.log("클립보드 동기화 시작")
         // 접속 직후 지금 클립보드 내용도 Windows에서 바로 붙여넣을 수 있게 한 번 알린다.
         lastChange = -1
         poll()
@@ -31,8 +32,9 @@ final class ClipboardSync {
         let pb = NSPasteboard.general
         if pb.string(forType: .string) == text { return }
         pb.clearContents()
-        pb.setString(text, forType: .string)
+        let ok = pb.setString(text, forType: .string)
         lastChange = pb.changeCount
+        ServerController.log("클립보드: Windows → Mac \(text.count)자 \(ok ? "넣음" : "실패")")
     }
 
     private func poll() {
@@ -43,6 +45,7 @@ final class ClipboardSync {
         let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
         if pb.types?.contains(concealed) == true { return }
         guard let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= maxLength else { return }
+        ServerController.log("클립보드: Mac 복사 감지 \(text.count)자 → Windows에 알림")
         text.withCString { mrdp_clipboard_set_local_text($0) }
     }
 }

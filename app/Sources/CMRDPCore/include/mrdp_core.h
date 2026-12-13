@@ -34,6 +34,11 @@ typedef struct {
     bool clipboard_sync;
 } MrdpConfig;
 
+/* Mac 해상도 맞추기 */
+void mrdp_set_display_modes(const uint32_t *pairs, size_t count);
+void mrdp_set_match_display_mode(bool on);
+void mrdp_wanted_mode(uint32_t *width, uint32_t *height);
+
 /* 클립보드 동기화 */
 void mrdp_set_clipboard_sync(bool on);
 void mrdp_clipboard_set_local_text(const char *text);

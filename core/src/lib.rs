@@ -7,7 +7,7 @@ pub mod display;
 pub mod inject;
 pub mod keymap;
 pub mod session;
-mod clipboard;
+pub mod clipboard;
 pub mod tls;
 
 use std::ffi::{c_char, c_void, CStr};
@@ -261,6 +261,10 @@ pub extern "C" fn mrdp_set_desktop_size(width: u32, height: u32) {
     if let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) {
         if width > 0 && height > 0 {
             frames().set_size_hint(ironrdp_server::DesktopSize { width, height });
+            // 접속 중에 Mac 해상도가 바뀌면 마우스 좌표 배율도 바로 맞춘다.
+            if let (Some(r), Some((_, sx, sy))) = (running().as_ref(), frames().output()) {
+                r.session.set_pointer_scale(sx, sy);
+            }
         }
     }
 }
@@ -270,6 +274,44 @@ pub extern "C" fn mrdp_set_desktop_size(width: u32, height: u32) {
 pub extern "C" fn mrdp_set_backing_scale(scale: f64) {
     if scale.is_finite() && scale >= 1.0 {
         frames().set_backing_scale(scale);
+    }
+}
+
+/// Mac 주 화면이 지원하는 해상도들 (포인트, [w0,h0,w1,h1,...])
+///
+/// # Safety
+/// `pairs`는 `count * 2`개의 u32를 읽을 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_set_display_modes(pairs: *const u32, count: usize) {
+    if pairs.is_null() {
+        return;
+    }
+    // SAFETY: 위 문서 참고
+    let v = unsafe { std::slice::from_raw_parts(pairs, count * 2) };
+    let modes = v
+        .chunks(2)
+        .filter_map(|c| Some(ironrdp_server::DesktopSize { width: u16::try_from(c[0]).ok()?, height: u16::try_from(c[1]).ok()? }))
+        .collect();
+    frames().set_modes(modes);
+}
+
+/// 접속하는 동안 Mac 해상도를 클라이언트 창에 맞출지
+#[no_mangle]
+pub extern "C" fn mrdp_set_match_display_mode(on: bool) {
+    frames().set_match_mode(on);
+}
+
+/// 지금 접속에 맞춰 바꿔야 할 Mac 해상도 (포인트). 없으면 0.
+///
+/// # Safety
+/// `width`, `height`는 쓸 수 있는 포인터여야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_wanted_mode(width: *mut u32, height: *mut u32) {
+    let (w, h) = frames().wanted_mode().map(|s| (u32::from(s.width), u32::from(s.height))).unwrap_or((0, 0));
+    // SAFETY: 위 문서 참고
+    unsafe {
+        if !width.is_null() { *width = w; }
+        if !height.is_null() { *height = h; }
     }
 }
 

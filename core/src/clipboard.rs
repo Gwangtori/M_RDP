@@ -14,7 +14,7 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_core::impl_as_any;
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, info};
+use tracing::info;
 
 /// Windows에서 복사한 텍스트를 Mac에 넣는 콜백
 pub type TextSink = Arc<dyn Fn(String) + Send + Sync>;
@@ -62,6 +62,7 @@ impl ClipboardHub {
         if !i.enabled {
             return;
         }
+        info!(len = text.chars().count(), ready = i.ready, "clipboard: Mac에서 복사됨");
         i.local_text = Some(text);
         if i.ready {
             Self::send(&i, ClipboardMessage::SendInitiateCopy(text_formats()));
@@ -123,6 +124,8 @@ impl CliprdrBackend for Backend {
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
         let i = self.hub.0.lock();
+        let ids: Vec<u32> = available_formats.iter().map(|f| f.id().value()).collect();
+        info!(?ids, enabled = i.enabled, "clipboard: Windows에서 복사됨");
         if !i.enabled {
             return;
         }
@@ -133,6 +136,7 @@ impl CliprdrBackend for Backend {
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         let i = self.hub.0.lock();
+        info!(format = request.format.value(), have = i.local_text.is_some(), "clipboard: Windows가 붙여넣기 요청");
         let resp = match (&i.local_text, request.format) {
             (Some(t), ClipboardFormatId::CF_UNICODETEXT) if i.enabled => OwnedFormatDataResponse::new_unicode_string(t),
             _ => OwnedFormatDataResponse::new_error(),
@@ -142,17 +146,17 @@ impl CliprdrBackend for Backend {
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
         if response.is_error() {
-            debug!("clipboard: client returned error");
+            info!("clipboard: Windows가 오류 응답");
             return;
         }
         match response.to_unicode_string() {
             Ok(text) => {
-                debug!(len = text.len(), "clipboard: text from client");
+                info!(len = text.chars().count(), "clipboard: Windows 텍스트 받음 → Mac");
                 // 받은 텍스트가 다시 Mac → Windows로 되돌아가 알려지는 것은 해롭지 않지만, 상태는 맞춰 둔다.
                 self.hub.0.lock().local_text = Some(text.clone());
                 (self.sink.0)(text);
             }
-            Err(e) => debug!(?e, "clipboard: decode failed"),
+            Err(e) => info!(?e, "clipboard: 텍스트 해석 실패"),
         }
     }
 

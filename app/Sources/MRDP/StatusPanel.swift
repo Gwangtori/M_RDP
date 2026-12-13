@@ -21,6 +21,7 @@ final class StatusModel: ObservableObject {
     @Published var rightAltIsHangul = ServerController.rightAltIsHangul
     @Published var sendCursorShape = ServerController.sendCursorShape
     @Published var clipboardSync = ServerController.clipboardSync
+    @Published var matchResolution = ServerController.matchResolution
     @Published var preventSleep = ServerController.preventSleep
     @Published var keepDisplayOn = ServerController.keepDisplayOn
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -39,6 +40,7 @@ final class StatusModel: ObservableObject {
     var onRestart: () -> Void = {}
     var onQuit: () -> Void = {}
     var onClipboard: (Bool) -> Void = { _ in }
+    var onMatchResolution: (Bool) -> Void = { _ in }
     var onPreventSleep: (Bool) -> Void = { _ in }
     var onKeepDisplayOn: (Bool) -> Void = { _ in }
     var onCheckUpdate: () -> Void = {}
@@ -258,6 +260,10 @@ struct StatusPanelView: View {
                 ToggleRow(icon: "cursorarrow", tint: .purple, title: "커서 모양 보내기",
                           detail: "끄면 커서를 화면에 그려서 보냅니다",
                           isOn: model.binding(\.sendCursorShape, model.onCursorShape))
+                rowDivider
+                ToggleRow(icon: "rectangle.dashed", tint: .green, title: "Mac 해상도를 접속 창에 맞추기",
+                          detail: "접속 중엔 1:1로 선명하게, 끊으면 원래대로",
+                          isOn: model.binding(\.matchResolution, model.onMatchResolution))
                 rowDivider
                 ToggleRow(icon: "doc.on.clipboard", tint: .teal, title: "클립보드 공유",
                           detail: "Mac ↔ Windows 텍스트 복사·붙여넣기",

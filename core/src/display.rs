@@ -49,24 +49,34 @@ pub struct FrameStore {
     notify: Notify,
     /// 캡처가 아직 시작되지 않았을 때 알려 줄 화면 크기 (Swift가 미리 알려 줌, 포인트)
     size_hint: Mutex<Option<DesktopSize>>,
-    /// 화면 배율 (Retina = 2). 이 배율까지는 포인트보다 크게 보낼 수 있다.
-    backing_scale: Mutex<Option<f64>>,
     /// 접속한 클라이언트 창 크기
     client_size: Mutex<Option<DesktopSize>>,
+    /// Mac 주 화면이 지원하는 해상도들 (포인트)
+    modes: Mutex<Vec<DesktopSize>>,
+    /// 접속하는 동안 Mac 해상도를 클라이언트 창에 맞춰 바꾼다
+    match_mode: Mutex<bool>,
 }
 
-/// 보낼 화면 크기: Mac 화면 비율을 지키면서 클라이언트 창에 꼭 맞게.
-/// 클라이언트가 Mac 화면(포인트)보다 작으면 Mac에서 고품질로 줄여 보내고(mstsc가 줄이면 글자가 뭉개짐),
-/// 크면 Retina 실제 픽셀을 써서 더 선명하게 보낸다.
-pub fn fit_size(points: DesktopSize, client: DesktopSize, max_scale: f64) -> DesktopSize {
+/// 보낼 화면 크기 (Mac 해상도를 바꾸지 않을 때): 비율을 지키며 클라이언트 창 안에 들어가게 줄인다.
+/// 키우지는 않는다(Mac 화면 그대로가 가장 선명함). 너비는 8의 배수 — mstsc는 너비가 4의 배수가
+/// 아니면 줄 단위가 어긋나 화면이 비뚤어진다.
+pub fn fit_size(points: DesktopSize, client: DesktopSize) -> DesktopSize {
     let (pw, ph) = (f64::from(points.width), f64::from(points.height));
     let (cw, ch) = (f64::from(client.width), f64::from(client.height));
-    if pw <= 0.0 || ph <= 0.0 || cw <= 0.0 || ch <= 0.0 {
-        return points;
+    let s = if pw <= 0.0 || ph <= 0.0 || cw <= 0.0 || ch <= 0.0 { 1.0 } else { (cw / pw).min(ch / ph).min(1.0) };
+    DesktopSize {
+        width: (((pw * s).floor() as u32) & !7).clamp(8, 8192) as u16,
+        height: (((ph * s).floor() as u32) & !1).clamp(2, 8192) as u16,
     }
-    let s = (cw / pw).min(ch / ph).min(max_scale.max(1.0));
-    let even = |v: f64| -> u16 { ((v.floor() as u32) & !1).clamp(2, 8192) as u16 };
-    DesktopSize { width: even(pw * s), height: even(ph * s) }
+}
+
+/// 클라이언트 창 안에 들어가는 Mac 해상도 중 가장 큰 것 (너비가 8의 배수인 것만)
+pub fn best_mode(modes: &[DesktopSize], client: DesktopSize) -> Option<DesktopSize> {
+    modes
+        .iter()
+        .copied()
+        .filter(|m| m.width % 8 == 0 && m.width <= client.width && m.height <= client.height)
+        .max_by_key(|m| u32::from(m.width) * u32::from(m.height))
 }
 
 impl FrameStore {
@@ -78,23 +88,37 @@ impl FrameStore {
         *self.size_hint.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn set_backing_scale(&self, scale: f64) {
-        *self.backing_scale.lock().unwrap_or_else(|e| e.into_inner()) = Some(scale);
-    }
+    pub fn set_backing_scale(&self, _scale: f64) {}
 
     pub fn set_client_size(&self, size: Option<DesktopSize>) {
         *self.client_size.lock().unwrap_or_else(|e| e.into_inner()) = size;
     }
 
+    pub fn set_modes(&self, modes: Vec<DesktopSize>) {
+        *self.modes.lock().unwrap_or_else(|e| e.into_inner()) = modes;
+    }
+
+    pub fn set_match_mode(&self, on: bool) {
+        *self.match_mode.lock().unwrap_or_else(|e| e.into_inner()) = on;
+    }
+
+    /// 접속 중 바꿔야 할 Mac 해상도 (없으면 None)
+    pub fn wanted_mode(&self) -> Option<DesktopSize> {
+        if !*self.match_mode.lock().unwrap_or_else(|e| e.into_inner()) {
+            return None;
+        }
+        let client = (*self.client_size.lock().unwrap_or_else(|e| e.into_inner()))?;
+        best_mode(&self.modes.lock().unwrap_or_else(|e| e.into_inner()), client)
+    }
+
     /// 지금 보내야 할 화면 크기와, 클라이언트 좌표 → Mac 포인트 배율
     pub fn output(&self) -> Option<(DesktopSize, f64, f64)> {
         let points = self.hinted_size()?;
-        let out = match *self.client_size.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(c) => {
-                let scale = self.backing_scale.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(1.0);
-                fit_size(points, c, scale)
-            }
-            None => points,
+        let client = *self.client_size.lock().unwrap_or_else(|e| e.into_inner());
+        let out = match (self.wanted_mode(), client) {
+            (Some(m), _) => m,
+            (None, Some(c)) => fit_size(points, c),
+            (None, None) => points,
         };
         Some((
             out,
@@ -199,6 +223,7 @@ impl Drop for Updates {
     /// 연결이 끝나면 이 객체가 사라진다 → 눌린 키·버튼을 모두 떼고 상태를 알린다.
     fn drop(&mut self) {
         self.store.clear_frame();
+        self.store.set_client_size(None);
         self.session.on_disconnected();
     }
 }
@@ -285,17 +310,36 @@ mod tests {
     fn d(width: u16, height: u16) -> DesktopSize { DesktopSize { width, height } }
 
     #[test]
-    fn smaller_client_gets_downscaled_fit() {
-        // 실제 사례: Mac 1800x1169, mstsc 1920x1080
-        let o = fit_size(d(1800, 1169), d(1920, 1080), 2.0);
+    fn fit_never_upscales_and_width_is_multiple_of_8() {
+        // 실제 사례: Mac 1800x1169, mstsc 1920x1080 → 예전엔 1662(4의 배수 아님)
+        let o = fit_size(d(1800, 1169), d(1920, 1080));
         assert!(o.width <= 1920 && o.height <= 1080);
-        assert_eq!(o.height, 1080);
+        assert_eq!(o.width % 8, 0);
+        assert_eq!(fit_size(d(1512, 982), d(2560, 1440)), d(1512, 982));
     }
 
     #[test]
-    fn bigger_client_uses_retina_pixels_up_to_scale() {
-        assert_eq!(fit_size(d(1512, 982), d(2560, 1600), 2.0).width, 2462);
-        assert_eq!(fit_size(d(1000, 500), d(5000, 2500), 2.0), d(2000, 1000));
-        assert_eq!(fit_size(d(1000, 500), d(5000, 2500), 1.0), d(1000, 500));
+    fn best_mode_fits_client() {
+        let modes = [d(1147, 745), d(1352, 878), d(1512, 945), d(1512, 982), d(1800, 1169), d(1920, 1200), d(2294, 1432)];
+        assert_eq!(best_mode(&modes, d(1920, 1080)), Some(d(1512, 982)));
+        assert_eq!(best_mode(&modes, d(2560, 1440)), Some(d(1920, 1200)));
+        assert_eq!(best_mode(&modes, d(800, 600)), None);
+    }
+
+    #[test]
+    fn output_uses_matched_mode_one_to_one() {
+        let s = FrameStore::default();
+        s.set_size_hint(d(1800, 1169));
+        s.set_modes(vec![d(1512, 982), d(1800, 1169)]);
+        s.set_match_mode(true);
+        s.set_client_size(Some(d(1920, 1080)));
+        assert_eq!(s.output().unwrap().0, d(1512, 982));
+        // Mac이 그 해상도로 바뀐 뒤에는 1:1
+        s.set_size_hint(d(1512, 982));
+        let (o, sx, sy) = s.output().unwrap();
+        assert_eq!((o, sx, sy), (d(1512, 982), 1.0, 1.0));
+        s.set_match_mode(false);
+        s.set_size_hint(d(1800, 1169));
+        assert_eq!(s.output().unwrap().0.width % 8, 0);
     }
 }

@@ -45,6 +45,12 @@ final class ServerController {
         set { UserDefaults.standard.set(newValue, forKey: "clipboardSync"); mrdp_set_clipboard_sync(newValue) }
     }
 
+    /// 접속하는 동안 Mac 해상도를 Windows 창에 맞춘다 (선명하게 1:1)
+    static var matchResolution: Bool {
+        get { UserDefaults.standard.object(forKey: "matchResolution") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "matchResolution") }
+    }
+
     /// 서버가 켜져 있는 동안 Mac이 저절로 잠자지 않게 한다
     static var preventSleep: Bool {
         get { UserDefaults.standard.object(forKey: "preventSleep") as? Bool ?? true }
@@ -77,6 +83,9 @@ final class ServerController {
         let size = ScreenCapturer.mainDisplaySize()
         mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
         mrdp_set_backing_scale(ScreenCapturer.mainDisplayScale())
+        // 지난번에 해상도를 바꾼 채로 꺼졌으면 되돌린다.
+        DisplayModeManager.restore()
+        sendDisplayModes()
 
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         let rc: Int32 = Account.username.withCString { user in
@@ -127,6 +136,7 @@ final class ServerController {
         Task { await capturer.stop() }
         cursor.stop()
         clipboard.stop()
+        DisplayModeManager.restore()
         preventDisplaySleep(false)
         preventSystemSleep(false)
         state = .stopped
@@ -188,6 +198,14 @@ final class ServerController {
         case MRDP_STATE_CONNECTED:
             state = .connected
             sendFrontmostApp()
+            // Windows 창에 맞는 Mac 해상도로 바꾼 뒤 캡처를 시작한다 (1:1로 보내 선명하게).
+            var mw: UInt32 = 0, mh: UInt32 = 0
+            mrdp_wanted_mode(&mw, &mh)
+            if mw > 0 && mh > 0 {
+                DisplayModeManager.switchTo(width: Int(mw), height: Int(mh))
+                let size = ScreenCapturer.mainDisplaySize()
+                mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
+            }
             capturer.showsCursor = !Self.sendCursorShape
             Task {
                 do {
@@ -204,6 +222,7 @@ final class ServerController {
             Task { await capturer.stop() }
             cursor.stop()
             clipboard.stop()
+            DisplayModeManager.restore()
             applyPowerSettings()
         case MRDP_STATE_ERROR:
             state = .error("서버 오류 (포트 \(port)가 이미 사용 중일 수 있습니다). 로그를 확인하세요.")
@@ -244,6 +263,18 @@ final class ServerController {
     }
 
     /// 해상도가 바뀌면 캡처를 새 크기로 다시 시작한다 (코어가 Windows 쪽에 Resize를 보낸다).
+    /// 이 Mac이 지원하는 해상도와 "해상도 맞추기" 설정을 코어에 알린다.
+    private func sendDisplayModes() {
+        let pairs = DisplayModeManager.availableSizes().flatMap { [UInt32($0.0), UInt32($0.1)] }
+        pairs.withUnsafeBufferPointer { mrdp_set_display_modes($0.baseAddress, pairs.count / 2) }
+        mrdp_set_match_display_mode(Self.matchResolution)
+    }
+
+    func setMatchResolution(_ on: Bool) {
+        Self.matchResolution = on
+        mrdp_set_match_display_mode(on)
+    }
+
     private func screenChanged() {
         let size = ScreenCapturer.mainDisplaySize()
         mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
