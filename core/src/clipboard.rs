@@ -1,9 +1,4 @@
-//! 클립보드 동기화 (텍스트, 양방향).
-//!
-//! Mac → Windows: Swift가 NSPasteboard 변화를 감지해 `set_local_text`로 알려 주면, 클라이언트에
-//! "복사할 게 있다"(format list)를 보내고, 클라이언트가 붙여넣을 때 요청하면 텍스트를 보낸다.
-//! Windows → Mac: 클라이언트가 복사하면 바로 텍스트를 받아 와서 Swift 콜백으로 Mac 클립보드에 넣는다.
-
+//! Bidirectional Unicode text and screenshot transfer over CLIPRDR.
 use std::sync::{Arc, Mutex};
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
@@ -17,12 +12,40 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::info;
 
 /// Windows에서 복사한 텍스트를 Mac에 넣는 콜백
-pub type TextSink = Arc<dyn Fn(String) + Send + Sync>;
+pub type TextSink = Arc<dyn Fn(String, u64) + Send + Sync>;
 /// Windows에서 복사한 그림(CF_DIB 바이트)을 Mac에 넣는 콜백
-pub type ImageSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+pub type ImageSink = Arc<dyn Fn(Vec<u8>, u64) + Send + Sync>;
 
 /// CF_DIB (BITMAPINFO + 픽셀)
 pub const CF_DIB: ClipboardFormatId = ClipboardFormatId::CF_DIB;
+
+// Reject incomplete offers before handing them to the asynchronous Mac decoder.
+// Only the channel backend can still request another format for this copy.
+fn plausible_image(data: &[u8]) -> bool {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return data.len() >= 57 && &data[12..16] == b"IHDR" &&
+            data.windows(8).any(|s| s == b"\0\0\0\0IEND");
+    }
+    if !(40..=160_001_200).contains(&data.len()) { return false; }
+    let word = |n: usize| u32::from_le_bytes(data[n..n+4].try_into().unwrap());
+    let size = word(0);
+    let w = word(4);
+    let h = (word(8) as i32).unsigned_abs();
+    let bpp = word(12) >> 16;
+    if !matches!(size, 40 | 52 | 56 | 108 | 124) || size as usize >= data.len()
+        || word(12) & 0xffff != 1 || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
+        || h == 0 || w == 0 || w > 40_000_000 / h || word(32) > 256 {
+        return false;
+    }
+    let palette = if bpp <= 8 && word(32) == 0 { 1 << bpp } else { word(32) };
+    let masks = if size == 40 && word(16) == 3 { 12 } else { 0 };
+    let pixels = match word(16) {
+        0 | 3 => (w * bpp).div_ceil(32) * 4 * h,
+        1 | 2 => word(20).max(1),
+        _ => return false,
+    };
+    (size + masks + palette * 4) as usize + pixels as usize <= data.len()
+}
 
 /// 공유 상태: 지금 연결의 이벤트 채널과 Mac 쪽 최신 텍스트
 #[derive(Default)]
@@ -39,6 +62,12 @@ struct Inner {
     /// 클립보드 채널이 준비됨 (연결 중)
     ready: bool,
     enabled: bool,
+    epoch: u64,
+    offered: Option<u64>,
+    retries: u8,
+    local_owner: bool,
+    session: Arc<()>,
+    sharing: Arc<()>,
 }
 
 impl ClipboardHub {
@@ -53,12 +82,29 @@ impl ClipboardHub {
     }
 
     pub fn set_enabled(&self, on: bool) {
-        self.lock().enabled = on;
+        let mut i = self.lock();
+        if i.enabled == on { return; }
+        i.enabled = on;
+        i.invalidate();
+        if !on && i.ready {
+            i.offer();
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.lock().epoch
     }
 
     fn send(inner: &Inner, msg: ClipboardMessage) {
         if let Some(s) = &inner.sender {
-            let _ = s.send(ServerEvent::Clipboard(msg));
+            // Data and offers must not outlive the sharing setting. An in-flight
+            // request stays paired with its response until the channel closes.
+            let scope = if matches!(msg, ClipboardMessage::SendInitiatePaste(_)) {
+                &inner.session
+            } else {
+                &inner.sharing
+            };
+            let _ = s.send(ServerEvent::ScopedClipboard(Arc::downgrade(scope), msg));
         }
     }
 
@@ -73,6 +119,16 @@ impl ClipboardHub {
         if !i.enabled {
             return;
         }
+        // Swift already filters unchanged pasteboard generations. After ACK
+        // the same bytes can be a fresh copy following a Windows clear or
+        // failed paste. Only coalesce outstanding offers and empty clears.
+        if i.local_owner && (i.offered.is_some() || (text.is_none() && dib.is_none()))
+            && text == i.local_text && dib == i.local_dib {
+            return;
+        }
+        i.epoch = i.epoch.wrapping_add(1);
+        i.local_owner = true;
+        i.retries = 0;
         info!(
             text_len = text.as_ref().map(|t| t.chars().count()),
             image_bytes = dib.as_ref().map(Vec::len),
@@ -82,12 +138,31 @@ impl ClipboardHub {
         i.local_text = text;
         i.local_dib = dib;
         if i.ready {
-            Self::send(&i, ClipboardMessage::SendInitiateCopy(i.formats()));
+            i.offer();
         }
     }
 }
 
 impl Inner {
+    // CLIPRDR acknowledgements do not contain an ID. Keep one list in
+    // flight and coalesce intervening copies into the newest snapshot.
+    fn offer(&mut self) {
+        if self.offered.is_none() && self.ready && self.sender.is_some() {
+            self.offered = Some(self.epoch);
+            ClipboardHub::send(self, ClipboardMessage::SendInitiateCopy(self.formats()));
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.offered = None;
+        self.local_owner = false;
+        self.retries = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.sharing = Arc::new(());
+        self.local_text = None;
+        self.local_dib = None;
+    }
+
     fn formats(&self) -> Vec<ClipboardFormat> {
         let mut v = Vec::new();
         if self.enabled && self.local_text.is_some() {
@@ -107,7 +182,9 @@ pub struct Backend {
     sink: SinkRef,
     image_sink: ImageSinkRef,
     /// 마지막으로 Windows에 요청한 형식
-    pending: Option<ClipboardFormatId>,
+    pending: Option<(ClipboardFormatId, u64)>,
+    deferred: Option<(ClipboardFormatId, u64)>,
+    alternatives: std::collections::VecDeque<ClipboardFormatId>,
 }
 
 impl_as_any!(Backend);
@@ -143,48 +220,80 @@ impl CliprdrBackend for Backend {
         let mut i = self.hub.0.lock();
         i.ready = true;
         info!("clipboard ready");
-        // 연결 직전에 Mac에서 복사한 텍스트도 바로 붙여넣을 수 있게 알린다.
-        let f = i.formats();
-        if !f.is_empty() {
-            ClipboardHub::send(&i, ClipboardMessage::SendInitiateCopy(f));
-        }
+        if !i.formats().is_empty() { i.offer(); }
     }
 
     fn on_request_format_list(&mut self) {
-        let i = self.hub.0.lock();
-        ClipboardHub::send(&i, ClipboardMessage::SendInitiateCopy(i.formats()));
+        self.hub.0.lock().offer();
+    }
+
+    fn on_format_list_response(&mut self, ok: bool) {
+        let mut i = self.hub.0.lock();
+        let Some(epoch) = i.offered.take() else { return };
+        if !i.local_owner || !i.enabled { return; }
+        if epoch != i.epoch {
+            i.offer();
+        } else if !ok && i.retries < 3 && !i.formats().is_empty() {
+            let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+            let delay = 150u64 << i.retries;
+            i.retries += 1;
+            let hub = self.hub.0.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                let mut i = hub.lock();
+                if i.enabled && i.ready && i.local_owner && i.epoch == epoch { i.offer(); }
+            });
+        }
     }
 
     fn on_process_negotiated_capabilities(&mut self, _capabilities: ClipboardGeneralCapabilityFlags) {}
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        let i = self.hub.0.lock();
-        let ids: Vec<u32> = available_formats.iter().map(|f| f.id().value()).collect();
-        info!(?ids, enabled = i.enabled, "clipboard: Windows에서 복사됨");
-        if !i.enabled {
+        let mut i = self.hub.0.lock();
+        if !i.enabled { return; }
+        let has = |id| available_formats.iter().any(|f| f.id() == id);
+        // Windows can advertise several formats but fail to render the first.
+        // Only try alternatives from the same copy and in the same epoch.
+        self.alternatives.clear();
+        if self.image_sink.0.is_some() {
+            for id in [CF_DIB, ClipboardFormatId::CF_DIBV5] {
+                if has(id) { self.alternatives.push_back(id); }
+            }
+            if let Some(png) = available_formats.iter().find(|f| f.id().value() >= 0xc000 &&
+                f.name().is_some_and(|n| n.value().eq_ignore_ascii_case("PNG"))) {
+                self.alternatives.push_back(png.id());
+            }
+        }
+        if has(ClipboardFormatId::CF_UNICODETEXT) {
+            self.alternatives.push_back(ClipboardFormatId::CF_UNICODETEXT);
+        }
+        let want = self.alternatives.pop_front();
+        // A completed response may still be converting on the Mac. A clear
+        // or unsupported format supersedes it even after pending was consumed.
+        // A pending Windows request can predate the current Mac copy. Its
+        // presence alone must not let an empty format list revoke that copy.
+        if !i.local_owner || !available_formats.is_empty() {
+            i.epoch = i.epoch.wrapping_add(1);
+            i.local_owner = false;
+            i.local_text = None;
+            i.local_dib = None;
+        }
+        if self.pending.is_some() {
+            self.deferred = want.map(|f| (f, i.epoch));
             return;
         }
-        let has = |id: ClipboardFormatId| available_formats.iter().any(|f| f.id() == id);
-        // 텍스트가 있으면 텍스트, 없으면 그림
-        let want = if has(ClipboardFormatId::CF_UNICODETEXT) {
-            Some(ClipboardFormatId::CF_UNICODETEXT)
-        } else if has(CF_DIB) && self.image_sink.0.is_some() {
-            Some(CF_DIB)
-        } else {
-            None
-        };
-        self.pending = want;
         if let Some(f) = want {
+            self.pending = Some((f, i.epoch));
             ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(f));
         }
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         let i = self.hub.0.lock();
-        info!(format = request.format.value(), have = i.local_text.is_some(), "clipboard: Windows가 붙여넣기 요청");
+        info!(format = request.format.value(), have = i.formats().iter().any(|f| f.id() == request.format), "clipboard: Windows가 붙여넣기 요청");
         let resp = match request.format {
             ClipboardFormatId::CF_UNICODETEXT if i.enabled && i.local_text.is_some() => {
-                OwnedFormatDataResponse::new_unicode_string(i.local_text.as_deref().unwrap_or_default())
+                OwnedFormatDataResponse::new_unicode_string(&i.local_text.as_deref().unwrap_or_default().replace("\r\n", "\n").replace('\n', "\r\n"))
             }
             f if f == CF_DIB && i.enabled && i.local_dib.is_some() => {
                 OwnedFormatDataResponse::new_data(i.local_dib.clone().unwrap_or_default())
@@ -195,26 +304,33 @@ impl CliprdrBackend for Backend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        if response.is_error() {
-            info!("clipboard: Windows가 오류 응답");
+        let Some((format, epoch)) = self.pending.take() else { return };
+        let i = self.hub.0.lock();
+        if let Some((next, generation)) = self.deferred.take() {
+            if i.enabled && generation == i.epoch {
+                self.pending = Some((next, generation));
+                ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(next));
+            }
             return;
         }
-        if self.pending.take() == Some(CF_DIB) {
-            let data = response.data().to_vec();
-            info!(bytes = data.len(), "clipboard: Windows 그림 받음 → Mac");
+        if !i.enabled || epoch != i.epoch { return; }
+        info!(format = format.value(), bytes = response.data().len(), failed = response.is_error(),
+              "clipboard: Windows 응답");
+        if response.is_error() || response.data().is_empty()
+            || (format != ClipboardFormatId::CF_UNICODETEXT && !plausible_image(response.data())) {
+            if let Some(next) = self.alternatives.pop_front() {
+                self.pending = Some((next, epoch));
+                ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(next));
+            }
+            return;
+        }
+        drop(i);
+        if format != ClipboardFormatId::CF_UNICODETEXT {
             if let Some(sink) = &self.image_sink.0 {
-                sink(data);
+                sink(response.data().to_vec(), epoch);
             }
-            return;
-        }
-        match response.to_unicode_string() {
-            Ok(text) => {
-                info!(len = text.chars().count(), "clipboard: Windows 텍스트 받음 → Mac");
-                // 받은 텍스트가 다시 Mac → Windows로 되돌아가 알려지는 것은 해롭지 않지만, 상태는 맞춰 둔다.
-                self.hub.0.lock().local_text = Some(text.clone());
-                (self.sink.0)(text);
-            }
-            Err(e) => info!(?e, "clipboard: 텍스트 해석 실패"),
+        } else if let Ok(text) = response.to_unicode_string() {
+            (self.sink.0)(text.replace("\r\n", "\n"), epoch);
         }
     }
 
@@ -233,7 +349,10 @@ impl CliprdrBackend for Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        self.hub.0.lock().ready = false;
+        let mut i = self.hub.0.lock();
+        i.ready = false;
+        i.session = Arc::new(());
+        i.invalidate();
     }
 }
 
@@ -251,6 +370,8 @@ impl CliprdrBackendFactory for Factory {
             sink: SinkRef(Arc::clone(&self.sink)),
             image_sink: ImageSinkRef(self.image_sink.clone()),
             pending: None,
+            deferred: None,
+            alternatives: Default::default(),
         })
     }
 }
@@ -262,3 +383,191 @@ impl ServerEventSender for Factory {
 }
 
 impl CliprdrServerFactory for Factory {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_and_reconnecting_expire_offers_and_late_replies() {
+        let hub = ClipboardHub::new(true);
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let images = Arc::new(Mutex::new(Vec::new()));
+        let out = text.clone();
+        let pics = images.clone();
+        let factory = Factory {
+            hub: hub.clone(),
+            sink: Arc::new(move |s, _| out.lock().unwrap().push(s)),
+            image_sink: Some(Arc::new(move |d, _| pics.lock().unwrap().push(d))),
+        };
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        let epoch = hub.epoch();
+        hub.set_local(Some("old".into()), Some(vec![1, 2, 3]));
+        let scope = Arc::downgrade(&hub.lock().sharing);
+        backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+        hub.set_enabled(false);
+        assert!(scope.upgrade().is_none());
+        assert_ne!(epoch, hub.epoch());
+        hub.set_enabled(true);
+        assert!(hub.lock().formats().is_empty());
+        backend.on_remote_copy(&[ClipboardFormat::new(CF_DIB)]);
+        backend.on_format_data_response(FormatDataResponse::new_unicode_string("stale"));
+        assert!(text.lock().unwrap().is_empty());
+        let mut pixel = vec![0; 44];
+        pixel[0] = 40;
+        pixel[4] = 1;
+        pixel[8] = 1;
+        pixel[12] = 1;
+        pixel[14] = 24;
+        backend.on_format_data_response(FormatDataResponse::new_data(pixel.clone()));
+        assert_eq!(*images.lock().unwrap(), vec![pixel]);
+        backend.on_remote_copy(&[ClipboardFormat::new(CF_DIB)]);
+        hub.set_enabled(false);
+        backend.on_format_data_response(FormatDataResponse::new_data(vec![7]));
+        assert_eq!(images.lock().unwrap().len(), 1);
+        hub.set_enabled(true);
+        hub.set_local_text("before disconnect".into());
+        let before = hub.epoch();
+        drop(backend);
+        assert_ne!(hub.epoch(), before);
+        assert!(hub.lock().formats().is_empty());
+    }
+
+    #[test]
+    fn recopy_after_windows_clear_reoffers_text_and_image() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}), image_sink: None };
+        factory.set_sender(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        for (text, dib) in [(Some("한글".to_owned()), None), (None, Some(vec![1, 2, 3]))] {
+            hub.set_local(text.clone(), dib.clone());
+            assert!(rx.try_recv().is_ok());
+            backend.on_format_list_response(true);
+            backend.on_remote_copy(&[]);
+            assert!(rx.try_recv().is_err());
+            hub.set_local(text, dib);
+            assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(_)))));
+            backend.on_format_list_response(true);
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesce_and_retry_only_current_offer() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}), image_sink: None };
+        factory.set_sender(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        hub.set_local_text("A".into());
+        assert!(rx.try_recv().is_ok());
+        hub.set_local_text("A".into());
+        assert!(rx.try_recv().is_err());
+        hub.set_local_text("B".into());
+        hub.set_local(None, Some(vec![1,2,3]));
+        assert!(rx.try_recv().is_err());
+        backend.on_format_list_response(true);
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(f))) if f[0].id() == CF_DIB));
+        backend.on_format_list_response(false);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+        backend.on_format_list_response(false);
+        hub.set_enabled(false);
+        let _ = rx.try_recv().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_image_request_tries_only_current_alternatives() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = Arc::new(Mutex::new(String::new()));
+        let out = text.clone();
+        let mut factory = Factory { hub: hub.clone(),
+            sink: Arc::new(move |s, _| *out.lock().unwrap() = s),
+            image_sink: Some(Arc::new(|_, _| panic!("empty image"))) };
+        factory.set_sender(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        let ids = [CF_DIB, ClipboardFormatId::CF_DIBV5, ClipboardFormatId::CF_UNICODETEXT];
+        backend.on_remote_copy(&ids.map(ClipboardFormat::new));
+        for id in ids {
+            assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(f))) if f == id));
+            if id == CF_DIB { backend.on_format_data_response(FormatDataResponse::new_error()); }
+            else if id == ClipboardFormatId::CF_DIBV5 { backend.on_format_data_response(FormatDataResponse::new_data(vec![])); }
+            else { backend.on_format_data_response(FormatDataResponse::new_unicode_string("한글")); }
+        }
+        assert_eq!(*text.lock().unwrap(), "한글");
+        backend.on_remote_copy(&ids.map(ClipboardFormat::new));
+        rx.try_recv().unwrap();
+        let mut truncated = vec![0; 248];
+        truncated[0] = 40;
+        truncated[4] = 100;
+        truncated[8] = 100;
+        truncated[12] = 1;
+        truncated[14] = 32;
+        backend.on_format_data_response(FormatDataResponse::new_data(truncated));
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(f))) if f == ClipboardFormatId::CF_DIBV5));
+        backend.on_format_data_response(FormatDataResponse::new_error());
+        rx.try_recv().unwrap();
+        backend.on_format_data_response(FormatDataResponse::new_error());
+        backend.on_remote_copy(&ids.map(ClipboardFormat::new));
+        rx.try_recv().unwrap();
+        hub.set_local_text("new".into());
+        rx.try_recv().unwrap();
+        backend.on_format_data_response(FormatDataResponse::new_error());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn remote_clear_expires_an_image_already_queued_for_conversion() {
+        let hub = ClipboardHub::new(true);
+        let factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}),
+            image_sink: Some(Arc::new(|_, _| {})) };
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        backend.on_remote_copy(&[ClipboardFormat::new(CF_DIB)]);
+        let mut pixel = vec![0; 44];
+        pixel[0] = 40;
+        pixel[4] = 1;
+        pixel[8] = 1;
+        pixel[12] = 1;
+        pixel[14] = 24;
+        backend.on_format_data_response(FormatDataResponse::new_data(pixel));
+        let converting = hub.epoch();
+        backend.on_remote_copy(&[]);
+        assert_ne!(hub.epoch(), converting);
+    }
+
+    #[test]
+    fn stale_pending_request_and_empty_list_do_not_erase_new_mac_copy() {
+        let hub = ClipboardHub::new(true);
+        let factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| panic!("stale text")),
+            image_sink: Some(Arc::new(|_, _| panic!("stale screenshot"))) };
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        backend.on_remote_copy(&[ClipboardFormat::new(CF_DIB)]);
+        hub.set_local_text("한글".into());
+        let epoch = hub.epoch();
+        backend.on_remote_copy(&[]);
+        backend.on_format_data_response(FormatDataResponse::new_error());
+        assert_eq!(hub.epoch(), epoch);
+        assert_eq!(hub.lock().local_text.as_deref(), Some("한글"));
+    }
+
+    #[test]
+    fn new_local_copy_supersedes_remote_response() {
+        let hub = ClipboardHub::new(true);
+        let factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| panic!("stale text")),
+            image_sink: Some(Arc::new(|_, _| panic!("stale screenshot"))) };
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_DIBV5)]);
+        hub.set_local_text("new".into());
+        backend.on_format_data_response(FormatDataResponse::new_data(vec![1]));
+        assert_eq!(hub.lock().local_text.as_deref(), Some("new"));
+    }
+}

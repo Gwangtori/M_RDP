@@ -57,6 +57,7 @@ pub struct FrameStore {
     modes: Mutex<Vec<DesktopSize>>,
     /// 접속하는 동안 Mac 해상도를 클라이언트 창에 맞춰 바꾼다
     match_mode: Mutex<bool>,
+    fill_height: Mutex<bool>,
 }
 
 /// Mac 화면을 클라이언트 창에 꽉 차게 넣을 크기 (비율 유지). Retina 원본 픽셀이 있으니
@@ -86,9 +87,12 @@ pub fn best_mode(modes: &[DesktopSize], client: DesktopSize) -> Option<DesktopSi
         .max_by_key(|m| u32::from(m.width) * u32::from(m.height))
 }
 
+pub use ironrdp_server::{cap_width, MAX_WIDTH};
+
 /// 보낼 화면 배치
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
+    pub capture: DesktopSize,
     /// RDP 화면 크기 (= 클라이언트 창)
     pub size: DesktopSize,
     /// 그 안에서 Mac 화면이 놓일 자리 (x, y, w, h)
@@ -149,14 +153,37 @@ impl FrameStore {
         if !*self.match_mode.lock().unwrap_or_else(|e| e.into_inner()) {
             return None;
         }
-        let client = (*self.client_size.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let client = cap_width((*self.client_size.lock().unwrap_or_else(|e| e.into_inner()))?);
         best_mode(&self.modes.lock().unwrap_or_else(|e| e.into_inner()), client)
+    }
+
+    pub fn set_fill_height(&self, enabled: bool) {
+        *self.fill_height.lock().unwrap_or_else(|e| e.into_inner()) = enabled;
     }
 
     /// 지금 보낼 화면 배치
     pub fn output(&self) -> Option<Layout> {
         let points = self.hinted_size()?;
-        let client = *self.client_size.lock().unwrap_or_else(|e| e.into_inner());
+        let client = (*self.client_size.lock().unwrap_or_else(|e| e.into_inner())).map(cap_width);
+        // 세로로 긴 창은 Mac 전체를 높이에 맞춰 먼저 캡처한 뒤 가로로 자른다.
+        // 초대형 캡처는 기존 전체 보기로 돌려 메모리 사용을 제한한다.
+        if let Some(size) = client.filter(|_| *self.fill_height.lock().unwrap_or_else(|e| e.into_inner())) {
+            let width = (u32::from(size.height) * u32::from(points.width))
+                .div_ceil(u32::from(points.height.max(1))).next_multiple_of(2);
+            if width > u32::from(size.width) && width <= 4096 && size.height <= 2560 {
+                let capture = DesktopSize { width: width as u16, height: size.height };
+                return Some(Layout {
+                    size, capture, content: (0, 0, capture.width, capture.height),
+                    map: PointerMap {
+                        ox: -f64::from((capture.width - size.width) / 2), oy: 0.0,
+                        sx: f64::from(points.width) / f64::from(capture.width),
+                        sy: f64::from(points.height) / f64::from(capture.height),
+                        max_x: f64::from(points.width) - 1.0,
+                        max_y: f64::from(points.height) - 1.0,
+                    },
+                });
+            }
+        }
         let content = match (self.wanted_mode(), client) {
             (Some(m), _) => m,
             (None, Some(c)) => {
@@ -174,6 +201,7 @@ impl FrameStore {
         let x = ((size.width - content.width) / 2) & !1;
         let y = ((size.height - content.height) / 2) & !1;
         Some(Layout {
+            capture: size,
             size,
             content: (x, y, content.width, content.height),
             map: PointerMap {
@@ -276,6 +304,8 @@ impl RdpServerDisplay for Display {
             frame_seq: 0,
             cursor_seq: 0,
             pending,
+            sent: 0,
+            viewport: None,
         }))
     }
 }
@@ -288,6 +318,8 @@ struct Updates {
     frame_seq: u64,
     cursor_seq: u64,
     pending: VecDeque<DisplayUpdate>,
+    sent: u64,
+    viewport: Option<(Layout, u16)>,
 }
 
 impl Drop for Updates {
@@ -301,11 +333,35 @@ impl Drop for Updates {
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
+    fn newer_snapshot(&self) -> bool {
+        let s = self.store.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.frame_seq != self.frame_seq && s.frame.as_ref().is_some_and(|f|
+            f.width == self.size.width && f.height == self.size.height)
+    }
+
     async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
         loop {
             if let Some(u) = self.pending.pop_front() {
                 tracing::trace!(update = ?std::mem::discriminant(&u), "display update");
                 return Ok(Some(u));
+            }
+            let layout = self.store.output();
+            let mut moved = false;
+            let mut pan_enabled = false;
+            if let Some(l) = layout {
+                let max = l.capture.width - l.size.width;
+                pan_enabled = max > 0;
+                if self.viewport.map(|v| v.0) != Some(l) {
+                    self.viewport = Some((l, max / 2));
+                    self.session.set_pointer_map(l.map);
+                    tracing::info!(capture = ?l.capture, desktop = ?l.size, "viewport");
+                    moved = true;
+                }
+                if let Some((_, left)) = &mut self.viewport {
+                    if pan_enabled {
+                        moved |= self.session.pan(l.size.width, max, left);
+                    }
+                }
             }
             let (frame, cursor) = {
                 let s = self.store.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,7 +371,7 @@ impl RdpServerDisplayUpdates for Updates {
                 } else {
                     None
                 };
-                let frame = if s.frame_seq != self.frame_seq {
+                let frame = if moved || s.frame_seq != self.frame_seq {
                     self.frame_seq = s.frame_seq;
                     s.frame.clone()
                 } else {
@@ -329,22 +385,45 @@ impl RdpServerDisplayUpdates for Updates {
                     self.pending.push_back(DisplayUpdate::RGBAPointer(p));
                 }
             }
-            if let Some(f) = frame {
+            if let Some(mut f) = frame {
+                if let Some((l, left)) = self.viewport {
+                    // 이전 캡처 스트림에서 늦게 도착한 프레임은 무시한다.
+                    if f.width != l.capture.width || f.height != l.capture.height { continue; }
+                    if l.capture.width > l.size.width {
+                        f = f.crop(left, l.size.width);
+                    }
+                }
                 if f.width != self.size.width || f.height != self.size.height {
                     self.size = DesktopSize { width: f.width, height: f.height };
-                    if let Some(l) = self.store.output() {
-                        self.session.set_pointer_map(l.map);
-                    }
                     self.pending.push_back(DisplayUpdate::Resize(self.size));
                 }
                 if let Some(b) = bitmap(f) {
+                    self.sent += 1;
+                    if self.sent == 1 || self.sent % 300 == 0 {
+                        tracing::info!(n = self.sent, w = b.width.get(), h = b.height.get(), "화면 보냄");
+                    }
                     self.pending.push_back(DisplayUpdate::Bitmap(b));
                 }
             }
             if self.pending.is_empty() {
-                self.store.notify.notified().await;
+                tokio::select! {
+                    _ = self.store.notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(40)), if pan_enabled => {}
+                }
             }
         }
+    }
+}
+
+impl Frame {
+    fn crop(self, left: u16, width: u16) -> Self {
+        let start = usize::from(left) * 4;
+        let stride = usize::from(width) * 4;
+        let mut data = Vec::with_capacity(stride * usize::from(self.height));
+        for row in self.data.chunks_exact(self.stride).take(usize::from(self.height)) {
+            data.extend_from_slice(&row[start..start + stride]);
+        }
+        Self { width, height: self.height, stride, data: data.into() }
     }
 }
 
@@ -404,6 +483,19 @@ mod tests {
     }
 
     #[test]
+    fn high_resolution_bounds_keep_aspect_and_limit_memory() {
+        for size in [d(2560, 1440), d(3440, 1440), d(3840, 2160), d(2160, 3840)] {
+            assert_eq!(cap_width(size), size);
+        }
+        for size in [d(7680, 4320), d(4096, 4096), d(2160, 5120)] {
+            let out = cap_width(size);
+            assert!(out.width.max(out.height) <= 4096);
+            assert!(u32::from(out.width) * u32::from(out.height) <= 4096 * 2160);
+            assert_eq!(out, cap_width(out));
+        }
+    }
+
+    #[test]
     fn output_pads_to_client_and_maps_pointer() {
         let s = FrameStore::default();
         s.set_size_hint(d(1800, 1169));
@@ -411,13 +503,17 @@ mod tests {
         s.set_match_mode(true);
         s.set_client_size(Some(d(2560, 1440)));
         let l = s.output().unwrap();
-        assert_eq!(l.size, d(2560, 1440), "화면 크기 = 클라이언트 창");
-        assert_eq!(l.content, (256, 54, 2048, 1330), "Mac 화면은 가운데");
+        assert_eq!(l.size, d(2560, 1440), "QHD 원본 크기 유지");
+        assert_eq!(l.content.2 % 8, 0);
         // Mac이 그 해상도로 바뀐 뒤: 1:1, 여백만큼 빼기
-        s.set_size_hint(d(2048, 1330));
-        let m = s.output().unwrap().map;
-        assert_eq!(m.point(256.0, 54.0), (0.0, 0.0));
-        assert_eq!(m.point(256.0 + 100.0, 54.0 + 50.0), (100.0, 50.0));
+        let mode = s.wanted_mode().unwrap();
+        assert_eq!(mode, d(2048, 1330), "QHD 안에 들어가는 가장 큰 해상도");
+        s.set_size_hint(mode);
+        let l = s.output().unwrap();
+        let (x, y) = (f64::from(l.content.0), f64::from(l.content.1));
+        let m = l.map;
+        assert_eq!(m.point(x, y), (0.0, 0.0));
+        assert_eq!(m.point(x + 100.0, y + 50.0), (100.0, 50.0));
         assert_eq!(m.point(0.0, 0.0), (0.0, 0.0), "여백은 가장자리로");
         // 해상도를 안 바꿀 때: 줄여서 가운데
         s.set_match_mode(false);
@@ -427,5 +523,24 @@ mod tests {
         let l = s.output().unwrap();
         assert_eq!(l.size, d(1920, 1080));
         assert_eq!(l.content.2 % 8, 0);
+    }
+
+    #[test]
+    fn mobile_height_fill_and_padded_crop() {
+        let s = FrameStore::default();
+        s.set_size_hint(d(1800, 1169));
+        s.set_client_size(Some(d(1080, 1196)));
+        s.set_fill_height(true);
+        let l = s.output().unwrap();
+        assert_eq!(l.size, d(1080, 1196));
+        assert_eq!(l.capture, d(1842, 1196));
+        assert_eq!(l.content, (0, 0, 1842, 1196));
+        assert_eq!(l.map.point(540.0, 598.0), (900.0, 584.5));
+        let f = Frame { width: 4, height: 2, stride: 20, data: Bytes::from((0..40).collect::<Vec<u8>>()) };
+        let cropped = f.crop(2, 2);
+        assert_eq!(cropped.stride, 8);
+        assert_eq!(&cropped.data[..], &[8,9,10,11,12,13,14,15,28,29,30,31,32,33,34,35]);
+        s.set_fill_height(false);
+        assert_eq!(s.output().unwrap().content, (0, 248, 1080, 700));
     }
 }

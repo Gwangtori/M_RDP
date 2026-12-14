@@ -67,4 +67,5 @@ productbuild \
 
 "$LSREGISTER" -u "$STAGE_APP" 2>/dev/null || true
 rm -rf "$WORK"
+VERSION="$VERSION" "$ROOT/packaging/verify_pkg.sh" "$PKG"
 echo "✅ 설치 패키지: $PKG"

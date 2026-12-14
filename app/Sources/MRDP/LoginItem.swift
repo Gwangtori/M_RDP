@@ -3,9 +3,8 @@ import ServiceManagement
 
 /// 로그인 시 자동 실행.
 ///
-/// ~/Library/LaunchAgents/com.mrdp.agent.plist 로 등록한다. SMAppService(로그인 항목 API)는
-/// 임시 서명 앱에서 예전 경로 기록이 남아 있으면 "Operation not permitted"로 거부해서 쓰지 않는다.
-/// 사용자의 선택(기본 켜짐)은 UserDefaults에 두고, 앱이 켜질 때마다 /Applications 설치본 기준으로 다시 맞춘다.
+/// 설치된 앱 번들을 등록해 시스템 설정에서도 번들 아이콘을 사용한다.
+/// 기존 실행 파일 방식은 앱 등록이 확인된 뒤에만 정리한다.
 @MainActor
 enum LoginItem {
     private static let key = "launchAtLogin"
@@ -25,24 +24,27 @@ enum LoginItem {
         set { UserDefaults.standard.set(newValue, forKey: key) }
     }
 
-    static var isEnabled: Bool {
+    private static var hasLegacyItem: Bool {
         guard let d = NSDictionary(contentsOf: plistURL),
               let args = d["ProgramArguments"] as? [String] else { return false }
         return args.first == installedExecutable
     }
 
-    /// 예전 방식 호환용 (이제 허용 대기 상태는 없음)
-    static var needsApproval: Bool { false }
+    static var isEnabled: Bool { SMAppService.mainApp.status == .enabled || hasLegacyItem }
+    static var needsApproval: Bool { SMAppService.mainApp.status == .requiresApproval }
 
     private static var isInstalledCopy: Bool {
-        Bundle.main.bundleURL.path.hasPrefix("/Applications/")
+        Bundle.main.executableURL?.path == installedExecutable
     }
 
     /// 앱이 켜질 때 호출: 사용자 선택에 맞춰 등록 상태를 맞춘다.
     static func sync() {
-        // 예전 버전이 SMAppService로 등록한 항목은 정리한다 (경로가 꼬여 있을 수 있음).
-        try? SMAppService.mainApp.unregister()
         guard isInstalledCopy else { return }
+        if UserDefaults.standard.bool(forKey: "loginBundleRegistered"), !hasLegacyItem {
+            // 시스템 설정에서 직접 끈 선택도 유지한다.
+            wanted = isEnabled || needsApproval
+            return
+        }
         apply(wanted)
     }
 
@@ -53,26 +55,22 @@ enum LoginItem {
     }
 
     private static func apply(_ on: Bool) {
-        let fm = FileManager.default
-        if on {
-            let plist: [String: Any] = [
-                "Label": label,
-                "ProgramArguments": [installedExecutable],
-                "RunAtLoad": true,
-                "KeepAlive": false,
-                "LimitLoadToSessionType": "Aqua",
-                "ProcessType": "Interactive",
-            ]
-            do {
-                try fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                try data.write(to: plistURL, options: .atomic)
-            } catch {
-                ServerController.log("로그인 항목 등록 실패: \(error.localizedDescription)")
+        guard isInstalledCopy else { return }
+        let service = SMAppService.mainApp
+        do {
+            if on {
+                if service.status != .enabled && !needsApproval { try service.register() }
+                if service.status == .enabled {
+                    UserDefaults.standard.set(true, forKey: "loginBundleRegistered")
+                    if hasLegacyItem { try FileManager.default.removeItem(at: plistURL) }
+                }
+            } else {
+                if service.status == .enabled || needsApproval { try service.unregister() }
+                if hasLegacyItem { try FileManager.default.removeItem(at: plistURL) }
             }
-        } else {
-            try? fm.removeItem(at: plistURL)
+        } catch {
+            ServerController.log("로그인 항목 설정 실패: \(error.localizedDescription)")
         }
-        ServerController.log("로그인 항목: 원함=\(on), 등록됨=\(isEnabled)")
+        ServerController.log("로그인 항목: 원함=\(on), 번들=\(service.status == .enabled), 기존=\(hasLegacyItem), 승인 대기=\(needsApproval)")
     }
 }

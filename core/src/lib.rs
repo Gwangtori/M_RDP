@@ -6,6 +6,7 @@
 pub mod display;
 pub mod inject;
 pub mod keymap;
+mod admission;
 pub mod session;
 pub mod clipboard;
 pub mod tls;
@@ -37,6 +38,7 @@ pub struct MrdpConfig {
     pub right_alt_is_hangul: bool,
     pub ctx: *mut c_void,
     pub on_ui: Option<UiCallback>,
+    pub on_keys: Option<session::KeyCallback>,
     pub on_state: Option<StateCallback>,
     /// Windows에서 복사한 텍스트를 Mac 클립보드에 넣는 콜백 (UTF-8)
     pub on_clipboard: Option<ClipboardCallback>,
@@ -45,7 +47,90 @@ pub struct MrdpConfig {
     pub on_clipboard_image: Option<ClipboardImageCallback>,
 }
 
-pub type ClipboardImageCallback = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+/// # Safety
+/// Borrow a live on_keys batch before posting or discarding it.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_input_kind(batch: *const c_void) -> i32 {
+    use keymap::{Action, flags, vk};
+    match unsafe { batch.cast::<session::InputBatch>().as_ref() } {
+        Some(session::InputBatch::ReleasePointer(_)) => 2,
+        Some(session::InputBatch::Keys(keys)) => match keys.as_slice() {
+            [Action::Key { code: vk::LEFT | vk::RIGHT, down: true, flags: flags::CONTROL }] => 1,
+            _ if keys.iter().all(|a| matches!(a, Action::Key {down:false,..}
+                | Action::Modifier {down:false,..} | Action::Unicode {down:false,..})) => 3,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+#[test]
+fn only_control_horizontal_arrows_are_space_shortcuts() {
+    use keymap::{flags::*, vk::{LEFT, RIGHT, UP}};
+    for (code, down, flags, kind) in [(LEFT,true,CONTROL,1),(RIGHT,true,CONTROL,1),
+        (LEFT,true,OPTION,0),(LEFT,true,COMMAND,0),(LEFT,true,0,0),(UP,true,CONTROL,0),
+        (RIGHT,false,CONTROL,3)] {
+        let batch = session::InputBatch::Keys(vec![keymap::Action::Key{code,down,flags}]);
+        assert_eq!(unsafe { mrdp_input_kind(std::ptr::from_ref(&batch).cast()) },kind);
+    }
+}
+
+/// # Safety
+/// Borrow a live on_keys batch before it is posted or discarded.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_is_paste(batch: *const c_void) -> bool {
+    let Some(session::InputBatch::Keys(keys)) = (unsafe { batch.cast::<session::InputBatch>().as_ref() })
+        else { return false };
+    keys.iter().any(|a| matches!(a, keymap::Action::Key {
+        code: keymap::vk::ANSI_V, down: true, flags
+    } if flags & keymap::flags::COMMAND != 0))
+}
+
+/// # Safety
+/// Borrow a live on_keys batch before it is posted or discarded.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_is_copy_or_cut(batch: *const c_void) -> bool {
+    let Some(session::InputBatch::Keys(keys)) = (unsafe { batch.cast::<session::InputBatch>().as_ref() })
+        else { return false };
+    keys.iter().any(|a| matches!(a, keymap::Action::Key {
+        code: keymap::vk::ANSI_C | keymap::vk::ANSI_X, down: true, flags: keymap::flags::COMMAND
+    }))
+}
+
+#[test]
+fn clipboard_commands_require_command_down() {
+    for (code, down, flags, copy, paste) in [
+        (8, true, keymap::flags::COMMAND, true, false),
+        (7, true, keymap::flags::COMMAND, true, false),
+        (8, false, keymap::flags::COMMAND, false, false),
+        (8, true, keymap::flags::CONTROL, false, false),
+        (9, true, keymap::flags::COMMAND, false, true),
+        (9, true, 0, false, false),
+    ] {
+        let batch = session::InputBatch::Keys(vec![keymap::Action::Key { code, down, flags }]);
+        let ptr = std::ptr::addr_of!(batch).cast();
+        assert_eq!(unsafe { mrdp_is_copy_or_cut(ptr) }, copy);
+        assert_eq!(unsafe { mrdp_is_paste(ptr) }, paste);
+    }
+}
+
+/// # Safety
+/// Consumes an unposted paste batch when the incoming image failed.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_discard_keys(batch: *mut c_void) {
+    if !batch.is_null() { drop(unsafe { Box::from_raw(batch.cast::<session::InputBatch>()) }); }
+}
+
+/// # Safety
+/// Call exactly once on the main queue for each non-discarded opaque batch from on_keys.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_post_keys(batch: *mut c_void) {
+    if batch.is_null() { return; }
+    let batch = unsafe { Box::from_raw(batch.cast::<session::InputBatch>()) };
+    batch.post();
+}
+
+pub type ClipboardImageCallback = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, epoch: u64);
 
 /// Mac 클립보드가 바뀌었다: 텍스트(없으면 NULL)와 그림(CF_DIB, 없으면 NULL/0)
 ///
@@ -59,12 +144,17 @@ pub unsafe extern "C" fn mrdp_clipboard_set_local(text: *const c_char, dib: *con
     clipboard_hub().set_local(t, d);
 }
 
-pub type ClipboardCallback = extern "C" fn(ctx: *mut c_void, text: *const c_char);
+pub type ClipboardCallback = extern "C" fn(ctx: *mut c_void, text: *const c_char, epoch: u64);
 
 /// 클립보드 공유 상태 (앱 수명 동안 하나)
 fn clipboard_hub() -> &'static Arc<clipboard::ClipboardHub> {
     static HUB: OnceLock<Arc<clipboard::ClipboardHub>> = OnceLock::new();
     HUB.get_or_init(|| clipboard::ClipboardHub::new(true))
+}
+
+#[no_mangle]
+pub extern "C" fn mrdp_clipboard_epoch() -> u64 {
+    clipboard_hub().epoch()
 }
 
 /// 클립보드 동기화 켜기/끄기
@@ -85,6 +175,7 @@ pub unsafe extern "C" fn mrdp_clipboard_set_local_text(text: *const c_char) {
 }
 
 struct Running {
+    credentials: tokio::sync::watch::Sender<Option<Credentials>>,
     events: UnboundedSender<ServerEvent>,
     stop: Arc<tokio::sync::Notify>,
     thread: JoinHandle<()>,
@@ -156,7 +247,7 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
     let _ = std::fs::create_dir_all(&data_dir);
     init_logging(&data_dir);
 
-    let callbacks = Callbacks { ctx: c.ctx, on_ui: c.on_ui, on_state: c.on_state };
+    let callbacks = Callbacks { ctx: c.ctx, on_ui: c.on_ui, on_keys: c.on_keys, on_state: c.on_state };
     let keycfg = keymap::Config { right_alt_is_hangul: c.right_alt_is_hangul, ..keymap::Config::default() };
     let session = Arc::new(Session::new(callbacks, keycfg));
     let addr = SocketAddr::from(([0, 0, 0, 0], c.port));
@@ -164,17 +255,17 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
     clipboard_hub().set_enabled(c.clipboard_sync);
     let clip_sink: clipboard::TextSink = {
         let (ctx, cb) = (c.ctx as usize, c.on_clipboard);
-        Arc::new(move |text: String| {
+        Arc::new(move |text: String, epoch| {
             if let (Some(f), Ok(cs)) = (cb, std::ffi::CString::new(text)) {
-                f(ctx as *mut c_void, cs.as_ptr());
+                f(ctx as *mut c_void, cs.as_ptr(), epoch);
             }
         })
     };
     let image_sink: clipboard::ImageSink = {
         let (ctx, cb) = (c.ctx as usize, c.on_clipboard_image);
-        Arc::new(move |data: Vec<u8>| {
+        Arc::new(move |data: Vec<u8>, epoch| {
             if let Some(f) = cb {
-                f(ctx as *mut c_void, data.as_ptr(), data.len());
+                f(ctx as *mut c_void, data.as_ptr(), data.len(), epoch);
             }
         })
     };
@@ -198,7 +289,7 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
                 let mut server = build_server(addr, &data_dir, Arc::clone(&thread_session), send_cursor_shape, clip_sink, image_sink)
                     .context("서버 구성 실패")?;
                 server.set_credentials(Some(Credentials { username, password, domain: None }));
-                let _ = tx.send(server.event_sender().clone());
+                let _ = tx.send((server.event_sender().clone(), server.credential_sender()));
                 info!(%addr, "listening");
                 thread_session.state(STATE_LISTENING);
                 serve(&mut server, addr, thread_stop).await
@@ -211,8 +302,8 @@ pub unsafe extern "C" fn mrdp_start(config: *const MrdpConfig) -> i32 {
     let Ok(thread) = thread else { return -1 };
 
     match rx.recv() {
-        Ok(events) => {
-            *guard = Some(Running { events, stop, thread, session });
+        Ok((events, credentials)) => {
+            *guard = Some(Running { credentials, events, stop, thread, session });
             0
         }
         Err(_) => {
@@ -239,46 +330,52 @@ fn build_server(
         .with_hybrid(acceptor, identity.pub_key)
         .with_input_handler(InputHandler(session))
         .with_display_handler(display)
+        .with_honor_client_desktop_size(true)
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory {
             hub: Arc::clone(clipboard_hub()),
             sink: clip_sink,
             image_sink: Some(image_sink),
         })))
+        .with_bitmap_codecs(server_codecs())
         .build())
 }
 
-/// 접속을 받는다. 연결 중에 새 접속이 오면 기존 연결을 끊고 새 접속을 받는다.
+/// 서버가 지원한다고 알리는 화면 압축 방식: 기본(RemoteFX, QOI) + NSCodec.
+/// 안드로이드 RDP 앱은 NSCodec만 지원해서, 이게 없으면 화면이 압축 없이 원본으로 간다.
+pub fn server_codecs() -> ironrdp_pdu::rdp::capability_sets::BitmapCodecs {
+    use ironrdp_pdu::rdp::capability_sets::{server_codecs_capabilities, Codec, CodecProperty, NsCodec};
+    let mut codecs = server_codecs_capabilities(&[]).expect("기본 코덱 목록");
+    codecs.0.push(Codec {
+        id: 0,
+        property: CodecProperty::NsCodec(NsCodec {
+            is_dynamic_fidelity_allowed: true,
+            is_subsampling_allowed: false,
+            color_loss_level: 3,
+        }),
+    });
+    codecs
+}
+
+/// 접속을 받는다. 새 접속이 NLA 인증을 통과한 뒤에만 기존 연결을 교체한다.
 /// (ironrdp의 run()은 한 번에 하나만 처리해서, 휴대폰이 붙어 있으면 PC 접속이 검은 화면으로 기다렸다)
 pub async fn serve(server: &mut RdpServer, addr: SocketAddr, stop: Arc<tokio::sync::Notify>) -> anyhow::Result<()> {
     let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
     socket.set_reuseaddr(true)?;
+    // 보내기 대기열을 작게: 네트워크가 느릴 때 오래된 화면이 커널 버퍼에 쌓여
+    // 화면이 몇 백 ms씩 늦게 보이는 것을 막는다 (접속 소켓이 이 값을 물려받음).
+    // 대기열이 차면 서버는 쌓아 두지 않고 그 사이 화면을 건너뛰고 최신 화면을 보낸다.
+    let _ = socket.set_send_buffer_size(256 * 1024);
     socket.bind(addr).context("포트 열기 실패")?;
     let listener = socket.listen(16)?;
-    let mut next = None;
-    loop {
-        let (stream, peer) = match next.take() {
-            Some(x) => x,
-            None => tokio::select! {
-                _ = stop.notified() => return Ok(()),
-                r = listener.accept() => r?,
-            },
-        };
-        let _ = stream.set_nodelay(true);
-        info!(%peer, "접속 시도");
-        tokio::select! {
-            r = server.run_connection(stream) => {
-                if let Err(error) = r {
-                    error!(?error, "Connection error");
-                }
-            }
-            r = listener.accept() => {
-                if let Ok((s, p)) = r {
-                    info!(old = %peer, new = %p, "새 접속이 와서 기존 연결을 끊음");
-                    next = Some((s, p));
-                }
-            }
-            _ = stop.notified() => return Ok(()),
-        }
+    server.enable_autodetect();
+    admission::run(server, listener, stop).await
+}
+
+/// 연결을 유지한 채 최신 화면을 다시 보낸다.
+#[no_mangle]
+pub extern "C" fn mrdp_refresh_screen() {
+    if let Some(r) = running().as_ref() {
+        let _ = r.events.send(ServerEvent::RefreshScreen);
     }
 }
 
@@ -303,7 +400,7 @@ pub unsafe extern "C" fn mrdp_set_credentials(username: *const c_char, password:
     // SAFETY: 위 문서 참고
     let (username, password) = unsafe { (cstr(username), cstr(password)) };
     if let Some(r) = running().as_ref() {
-        let _ = r.events.send(ServerEvent::SetCredentials(Credentials { username, password, domain: None }));
+        r.credentials.send_replace(Some(Credentials { username, password, domain: None }));
     }
 }
 
@@ -363,6 +460,11 @@ pub unsafe extern "C" fn mrdp_set_display_modes(pairs: *const u32, count: usize)
     frames().set_modes(modes);
 }
 
+#[no_mangle]
+pub extern "C" fn mrdp_set_fill_height(on: bool) {
+    frames().set_fill_height(on);
+}
+
 /// 접속하는 동안 Mac 해상도를 클라이언트 창에 맞출지
 #[no_mangle]
 pub extern "C" fn mrdp_set_match_display_mode(on: bool) {
@@ -405,7 +507,7 @@ pub unsafe extern "C" fn mrdp_content_rect(x: *mut u32, y: *mut u32, w: *mut u32
 /// `width`, `height`는 쓸 수 있는 포인터여야 한다.
 #[no_mangle]
 pub unsafe extern "C" fn mrdp_output_size(width: *mut u32, height: *mut u32) {
-    let (w, h) = frames().output().map(|l| (u32::from(l.size.width), u32::from(l.size.height))).unwrap_or((0, 0));
+    let (w, h) = frames().output().map(|l| (u32::from(l.capture.width), u32::from(l.capture.height))).unwrap_or((0, 0));
     // SAFETY: 위 문서 참고
     unsafe {
         if !width.is_null() { *width = w; }

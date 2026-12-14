@@ -5,29 +5,69 @@ import Foundation
 import ScreenCaptureKit
 
 /// 주 디스플레이를 ScreenCaptureKit으로 캡처해서 서버 코어에 넣는다.
-/// 해상도는 논리 해상도(포인트)로 받는다 (PLAN.md 6장 — Retina 2배 해상도는 보내지 않음).
+/// 작은 창에서는 2배로 받아 콘텐츠만 고품질 축소한 뒤 여백을 넣는다.
 final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "mrdp.capture", qos: .userInteractive)
-    private(set) var isRunning = false
+    private var revision = 0
+    private var transitioning = false
+    private var retryAfter = 0.0
     var showsCursor = false
     private var startedSize: (Int, Int)?
+    private weak var outputStream: SCStream?
+    private var resampler: DesktopResampler?
+    private var frames = 0
     private var watch: Timer?
 
-    /// 클라이언트 창 크기가 바뀌면(모바일 회전 등) 새 크기로 다시 캡처한다.
+    // Serialize start/stop on the main actor. A late callback from a previous
+    // session must never clear the replacement stream or restart after logout.
     @MainActor func watchOutputSize() {
         watch?.invalidate()
-        watch = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self, self.isRunning, let o = Self.outputSize(), let s = self.startedSize,
-                  o.width != s.0 || o.height != s.1 else { return }
-            self.startedSize = (o.width, o.height)
-            Task { try? await self.restart() }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkCapture() }
+        }
+        watch = timer
+        RunLoop.main.add(timer, forMode: .common)
+        restart()
+    }
+
+    @MainActor private func checkCapture() {
+        guard watch != nil, !transitioning else { return }
+        if stream == nil {
+            if ProcessInfo.processInfo.systemUptime >= retryAfter { restart() }
+        } else if let o = Self.outputSize(), let s = startedSize, o.width != s.0 || o.height != s.1 {
+            restart()
         }
     }
 
     @MainActor func stopWatching() {
         watch?.invalidate()
         watch = nil
+        restart()
+    }
+
+    @MainActor func restart() {
+        revision &+= 1
+        guard !transitioning else { return }
+        transitioning = true
+        Task { @MainActor in
+            defer { transitioning = false }
+            while true {
+                let ticket = revision
+                await stop()
+                guard watch != nil else { return }
+                if ticket != revision { continue }
+                do {
+                    try await start(ticket)
+                } catch {
+                    if ticket == revision {
+                        retryAfter = ProcessInfo.processInfo.systemUptime + 3
+                        ServerController.log("화면 캡처 시작 실패: \(error.localizedDescription)")
+                    }
+                }
+                if ticket == revision { return }
+            }
+        }
     }
 
     /// 주 디스플레이의 논리 크기 (포인트)
@@ -66,26 +106,36 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return Double(r.width) / Double(max(1, mainDisplaySize().width))
     }
 
-    func start() async throws {
-        guard !isRunning else { return }
+    @MainActor private func start(_ ticket: Int) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard ticket == revision else { return }
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
             ?? content.displays.first else {
             throw NSError(domain: "M_RDP", code: 1, userInfo: [NSLocalizedDescriptionKey: "디스플레이를 찾지 못했습니다"])
         }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let cfg = SCStreamConfiguration()
-        // 클라이언트 창에 꼭 맞는 크기로 받는다. 줄이든 키우든 ScreenCaptureKit이 Retina 원본에서
-        // 고품질로 만들어 주므로, mstsc가 다시 늘리거나 줄여서 글자가 뭉개지는 일이 없다.
         let out = Self.outputSize() ?? (display.width, display.height)
-        cfg.width = out.width
-        cfg.height = out.height
         startedSize = (out.width, out.height)
         cfg.scalesToFit = true
-        // 클라이언트 창과 같은 크기의 화면 가운데에 Mac 화면을 두고 나머지는 검게 채운다.
-        if let r = Self.contentRect(), r.width < CGFloat(out.width) || r.height < CGFloat(out.height) {
-            cfg.destinationRect = r
-            cfg.backgroundColor = Self.black
+        let rect = Self.contentRect() ?? CGRect(x: 0, y: 0, width: out.width, height: out.height)
+        let source: (Int, Int)? = CGDisplayCopyDisplayMode(display.displayID).flatMap { mode in
+            guard mode.pixelWidth > mode.width else { return nil }
+            return DesktopResampler.sourceSize(pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight, rect: rect)
+        }
+        let scaler = source == nil ? nil : DesktopResampler(width: out.width, height: out.height, rect: rect)
+        if let (width, height) = source, scaler != nil {
+            cfg.width = width
+            cfg.height = height
+            cfg.preservesAspectRatio = false
+            ServerController.log("Retina 축소: \(cfg.width)×\(cfg.height) → \(Int(rect.width))×\(Int(rect.height))")
+        } else {
+            cfg.width = out.width
+            cfg.height = out.height
+            if rect.width < CGFloat(out.width) || rect.height < CGFloat(out.height) {
+                cfg.destinationRect = rect
+                cfg.backgroundColor = Self.black
+            }
         }
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = CGColorSpace.sRGB
@@ -96,27 +146,40 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        try await s.startCapture()
+        queue.sync {
+            outputStream = s
+            resampler = scaler
+            frames = 0
+        }
         stream = s
-        isRunning = true
+        do {
+            try await s.startCapture()
+        } catch {
+            if stream === s { detach(s) }
+            throw error
+        }
+        guard ticket == revision, stream === s else { return }
+        retryAfter = 0
+        ServerController.log("화면 캡처 시작: \(out.width)x\(out.height), 자리 \(rect)")
     }
 
-    func stop() async {
-        guard let s = stream else { return }
+    @MainActor private func detach(_ s: SCStream) {
         stream = nil
-        isRunning = false
-        try? await s.stopCapture()
+        queue.sync {
+            if outputStream === s { outputStream = nil; resampler = nil }
+        }
     }
 
-    func restart() async throws {
-        await stop()
-        try await start()
+    @MainActor private func stop() async {
+        guard let s = stream else { return }
+        detach(s)
+        try? await s.stopCapture()
     }
 
     // MARK: SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sampleBuffer.isValid else { return }
+        guard stream === outputStream, type == .screen, sampleBuffer.isValid else { return }
         // 화면이 바뀐 프레임(complete)만 보낸다. idle 프레임은 건너뛴다.
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
@@ -127,19 +190,40 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-        mrdp_push_frame(
-            base.assumingMemoryBound(to: UInt8.self),
-            UInt32(CVPixelBufferGetWidth(pixelBuffer)),
-            UInt32(CVPixelBufferGetHeight(pixelBuffer)),
-            UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer))
-        )
+        var w = CVPixelBufferGetWidth(pixelBuffer), h = CVPixelBufferGetHeight(pixelBuffer)
+        var bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        var pixels = base
+        if let scaler = resampler {
+            guard let output = scaler.render(base, sourceWidth: w, sourceHeight: h, stride: bpr) else { return }
+            pixels = output
+            w = scaler.width
+            h = scaler.height
+            bpr = w * 4
+        }
+        frames += 1
+        if frames == 1 || frames == 300 {
+            let p = pixels.assumingMemoryBound(to: UInt8.self)
+            var lit = 0, total = 0
+            for y in stride(from: 0, to: h, by: 23) {
+                for x in stride(from: 0, to: w, by: 29) {
+                    let o = y * bpr + x * 4
+                    total += 1
+                    if p[o] > 12 || p[o + 1] > 12 || p[o + 2] > 12 { lit += 1 }
+                }
+            }
+            ServerController.log("화면 프레임 \(frames)번째: \(w)x\(h), 밝은 점 \(lit * 100 / max(1, total))%")
+        }
+        mrdp_push_frame(pixels.assumingMemoryBound(to: UInt8.self), UInt32(w), UInt32(h), UInt32(bpr))
     }
 
     // MARK: SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        NSLog("M_RDP: capture stopped: \(error.localizedDescription)")
-        isRunning = false
-        self.stream = nil
+        Task { @MainActor [weak self] in
+            guard let self, self.stream === stream else { return }
+            self.detach(stream)
+            self.retryAfter = ProcessInfo.processInfo.systemUptime + 1
+            ServerController.log("화면 캡처 멈춤: \(error.localizedDescription)")
+        }
     }
 }

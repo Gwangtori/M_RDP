@@ -48,6 +48,7 @@ pub mod vk {
     pub const ANSI_4: u16 = 0x15;
     pub const ANSI_Z: u16 = 0x06;
     pub const ANSI_C: u16 = 0x08;
+    pub const ANSI_X: u16 = 0x07;
     pub const ANSI_V: u16 = 0x09;
     pub const ANSI_T: u16 = 0x11;
     pub const ANSI_W: u16 = 0x0D;
@@ -96,7 +97,7 @@ pub enum Action {
     /// 수정자 키 (⌘⌃⌥⇧). flagsChanged 이벤트로 보낸다. `flags`는 변경 후 상태.
     Modifier { code: u16, down: bool, flags: u64 },
     /// 유니코드 문자 입력 (mstsc의 Unicode 이벤트)
-    Unicode { ch: u16, down: bool, flags: u64 },
+    Unicode { ch: char, down: bool, flags: u64 },
     /// 한/영 입력 소스 전환
     ToggleInputSource,
     /// Mac Caps Lock(대문자 고정) 토글
@@ -152,11 +153,15 @@ pub struct KeyMapper {
     pub config: Config,
     terminal_mode: bool,
     win: WinMods,
+    // Key-down and key-up units can be interleaved by the RDP client.
+    high_surrogate: [Option<u16>; 2],
+    unicode_shortcuts: [bool; 64],
     /// 현재 Mac 쪽에 눌려 있는 수정자 키코드
     mac_mods: Vec<u16>,
     pressed: HashMap<PhysKey, Emitted>,
     /// Alt+Tab으로 ⌘를 대신 누르고 있는 중
     alt_tab_active: bool,
+    last_space: Option<std::time::Instant>,
     /// 한국어 키보드의 한/영·한자 전용 키를 마지막으로 누른 시각.
     /// 이 키들은 뗌 신호 없이 누름만 오는 경우가 있어서, "눌린 상태"로 추적하면 두 번째부터 무시된다.
     last_ime_key: Option<(u8, std::time::Instant)>,
@@ -168,9 +173,12 @@ impl KeyMapper {
             config,
             terminal_mode: false,
             win: WinMods::default(),
+            high_surrogate: [None; 2],
+            unicode_shortcuts: [false; 64],
             mac_mods: Vec::new(),
             pressed: HashMap::new(),
             alt_tab_active: false,
+            last_space: None,
             last_ime_key: None,
         }
     }
@@ -201,11 +209,51 @@ impl KeyMapper {
 
     /// 스캔코드 키 이벤트 처리
     pub fn key(&mut self, code: u8, extended: bool, down: bool) -> Vec<Action> {
+        self.high_surrogate = [None; 2];
+        if !down && !extended {
+            if let Some(held) = self.unicode_shortcuts.get_mut(usize::from(code)) { *held = false; }
+        }
         if down { self.key_down(code, extended) } else { self.key_up(code, extended) }
     }
 
     /// 유니코드 입력 (화상 키보드 등)
     pub fn unicode(&mut self, ch: u16, down: bool) -> Vec<Action> {
+        let pending = &mut self.high_surrogate[down as usize];
+        let high = pending.take();
+        let scalar = match ch {
+            0xd800..=0xdbff => {
+                *pending = Some(ch);
+                return Vec::new();
+            }
+            0xdc00..=0xdfff => {
+                let Some(high) = high else { return Vec::new() };
+                0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(ch) - 0xdc00
+            }
+            _ => u32::from(ch),
+        };
+        let Some(ch) = char::from_u32(scalar) else { return Vec::new() };
+        // Some clients mix modifier scan codes with Unicode letters. Quartz
+        // needs the actual virtual key for shortcuts. Leave AltGr text alone.
+        // US Set 1 scan codes for unambiguous alphanumerics. Do not
+        // reinterpret punctuation, composed text or layout-specific symbols.
+        let scan = match ch.to_ascii_lowercase() {
+            'a'..='z' => Some([
+                0x1e_u8, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17,
+                0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13,
+                0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+            ][usize::from(ch.to_ascii_lowercase() as u8 - b'a')]),
+            '1'..='9' => Some(ch as u8 - b'1' + 2),
+            '0' => Some(0x0b),
+            _ => None,
+        };
+        if let Some(scan) = scan {
+            let index = usize::from(scan);
+            if self.unicode_shortcuts[index] || (down && self.win.ctrl() && !self.win.alt()
+                && !self.pressed.contains_key(&(scan, false))) {
+                self.unicode_shortcuts[index] = down;
+                return self.key(scan, false, down);
+            }
+        }
         vec![Action::Unicode { ch, down, flags: self.flags() }]
     }
 
@@ -222,6 +270,10 @@ impl KeyMapper {
         while let Some(code) = self.mac_mods.pop() {
             out.push(Action::Modifier { code, down: false, flags: self.flags() });
         }
+        self.last_ime_key = None;
+        self.last_space = None;
+        self.high_surrogate = [None; 2];
+        self.unicode_shortcuts.fill(false);
         self.win = WinMods::default();
         self.alt_tab_active = false;
         out
@@ -275,23 +327,32 @@ impl KeyMapper {
         }
     }
 
+    // Physical keys and Alt+Tab can hold the same Command key.
+    // Release it only after the last owner lets go, in either order.
+    fn release_if_unused(&mut self, code: u16, out: &mut Vec<Action>) {
+        if self.alt_tab_active && code == vk::COMMAND {
+            return;
+        }
+        if !self.pressed.values().any(|e| matches!(e, Emitted::Modifier { code: c } if *c == code)) {
+            self.release_mac_mod(code, out);
+        }
+    }
+
     fn key_down(&mut self, code: u8, ext: bool) -> Vec<Action> {
         let mut out = Vec::new();
         let phys = (code, ext);
 
         // --- 한/영, 한자, Caps Lock ---------------------------------------
         // 한국어 키보드 전용 키 (0x72/0xF2 한/영, 0x71/0xF1 한자): 뗌 신호가 오지 않을 수 있으므로
-        // 눌린 상태를 기억하지 않고 누를 때마다 처리한다. 같은 키가 150ms 안에 또 오면 중복으로 본다.
+        // 눌린 상태를 기억하지 않고 누를 때마다 처리한다. 한 번의 누름이 두 가지 코드로 연달아 온 경우만 합친다.
         if matches!(code, sc::HANGUL | sc::HANGUL_ALT | sc::HANJA | sc::HANJA_ALT) {
             let now = std::time::Instant::now();
             let is_hangul_key = matches!(code, sc::HANGUL | sc::HANGUL_ALT);
             let dup = matches!(self.last_ime_key, Some((c, t))
-                if (matches!(c, sc::HANGUL | sc::HANGUL_ALT) == is_hangul_key)
-                    && now.duration_since(t) < std::time::Duration::from_millis(150));
+                if c != code && (matches!(c, sc::HANGUL | sc::HANGUL_ALT) == is_hangul_key)
+                    && now.duration_since(t) < std::time::Duration::from_millis(20));
+            if dup { self.last_ime_key = None; return out; }
             self.last_ime_key = Some((code, now));
-            if dup {
-                return out;
-            }
             if is_hangul_key {
                 out.push(Action::ToggleInputSource);
             } else {
@@ -329,7 +390,31 @@ impl KeyMapper {
             return out;
         }
 
-        // 오토리피트: 처음 누를 때 정한 변환을 그대로 반복한다.
+        self.last_ime_key = None;
+        // A held arrow can repeat at 30 Hz. Limit only repeated makes,
+        // never a fresh press after key-up or the opposite direction.
+        if matches!(phys, (sc::LEFT | sc::RIGHT, true)) && self.flags() == flags::CONTROL {
+            if self.pressed.contains_key(&phys)
+                && self.last_space.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(520)) {
+                return out;
+            }
+            self.last_space = Some(std::time::Instant::now());
+        }
+        // Re-evaluate word movement, deletion and tab switching on repeat.
+        // Keep the original virtual key for key-up and for all remapped keys.
+        if matches!(phys, (sc::LEFT | sc::RIGHT | sc::DELETE, true)
+            | (sc::BACKSPACE | sc::TAB, false)) && !self.alt_tab_active && !self.win.alt()
+            && self.config.windows_habits && !self.terminal_mode {
+            if let Some(Emitted::Key { code: mac, .. }) = self.pressed.get(&phys).copied() {
+                let target = if self.win.ctrl() {
+                    let modifier = if code == sc::TAB { flags::CONTROL } else { flags::OPTION };
+                    Some((self.flags() & !flags::COMMAND) | modifier)
+                } else { None };
+                self.emit_key(phys, mac, target, &mut out);
+                return out;
+            }
+        }
+        // Other repeats keep the original mapping.
         if let Some(&prev) = self.pressed.get(&phys) {
             if let Emitted::Key { code, flags_override } = prev {
                 out.push(Action::Key { code, down: true, flags: flags_override.unwrap_or(self.flags()) });
@@ -337,9 +422,20 @@ impl KeyMapper {
             return out;
         }
 
-        // PrintScreen/SysRq는 Mac에 대응 키가 없지만 아래 규칙에서 캡처 단축키로 바꾼다.
-        let special = matches!(phys, (sc::PRTSC, true) | (sc::SYSRQ, false));
-        let Some(mac) = scancode_to_mac(code, ext).or(special.then_some(vk::ANSI_3)) else {
+        // PrintScreen/SysRq has no ordinary Mac key. Never fall through
+        // to a digit when terminal mode disables shortcut translation.
+        if matches!(phys, (sc::PRTSC, true) | (sc::SYSRQ, false)) {
+            if self.terminal_mode {
+                self.pressed.insert(phys, Emitted::Nothing);
+            } else {
+                let key = if self.win.alt() || code == sc::SYSRQ { vk::ANSI_4 } else { vk::ANSI_3 };
+                let capture = flags::COMMAND | flags::SHIFT;
+                let target = if self.win.ctrl() { capture | flags::CONTROL } else { capture };
+                self.emit_key(phys, key, Some(target), &mut out);
+            }
+            return out;
+        }
+        let Some(mac) = scancode_to_mac(code, ext) else {
             self.pressed.insert(phys, Emitted::Nothing);
             return out;
         };
@@ -386,10 +482,6 @@ impl KeyMapper {
         let rule: Option<(u16, u64)> = match phys {
             // Ctrl+Alt+End → ⌘⌥Esc (강제 종료). Ctrl+Alt+Del 대신.
             (sc::END, true) if w.ctrl() && w.alt() => Some((vk::ESCAPE, flags::COMMAND | flags::OPTION)),
-            // PrintScreen → ⌘⇧3, Alt+PrintScreen → ⌘⇧4
-            (sc::PRTSC, true) if w.alt() => Some((vk::ANSI_4, flags::COMMAND | flags::SHIFT)),
-            (sc::PRTSC, true) => Some((vk::ANSI_3, flags::COMMAND | flags::SHIFT)),
-            (sc::SYSRQ, false) => Some((vk::ANSI_4, flags::COMMAND | flags::SHIFT)),
             // Alt+F4 → ⌘Q (옵션)
             (sc::F4, false) if w.alt() && !w.ctrl() && self.config.alt_f4_quits => Some((vk::ANSI_Q, flags::COMMAND)),
             // Ctrl+Tab → ⌃Tab (탭 전환)
@@ -431,6 +523,9 @@ impl KeyMapper {
         let mut out = Vec::new();
         let phys = (code, ext);
 
+        if matches!(code, sc::HANGUL | sc::HANGUL_ALT | sc::HANJA | sc::HANJA_ALT) {
+            self.last_ime_key = None;
+        }
         // 한/영(오른쪽 Alt)을 누름 없이 뗌만 받으면 아무것도 하지 않는다.
         // mstsc는 창에 포커스가 올 때마다 "동기화 + 오른쪽 Alt 뗌"을 보낸다 (실제 로그). 한/영 키가 아니다.
         if self.config.right_alt_is_hangul && phys == (sc::ALT, true) {
@@ -444,7 +539,7 @@ impl KeyMapper {
         // Alt를 떼면 Alt+Tab으로 누르고 있던 ⌘도 뗀다.
         if self.alt_tab_active && is_win_mod && !self.win.alt() && matches!(phys, (sc::ALT, _)) {
             self.alt_tab_active = false;
-            self.release_mac_mod(vk::COMMAND, &mut out);
+            self.release_if_unused(vk::COMMAND, &mut out);
         }
 
         match emitted {
@@ -452,14 +547,7 @@ impl KeyMapper {
                 out.push(Action::Key { code, down: false, flags: flags_override.unwrap_or(self.flags()) });
             }
             Some(Emitted::Modifier { code }) => {
-                // 같은 Mac 수정자를 다른 키가 아직 누르고 있으면 떼지 않는다.
-                let still_held = self
-                    .pressed
-                    .values()
-                    .any(|e| matches!(e, Emitted::Modifier { code: c } if *c == code));
-                if !still_held {
-                    self.release_mac_mod(code, &mut out);
-                }
+                self.release_if_unused(code, &mut out);
             }
             Some(Emitted::Nothing) | None => {}
         }
@@ -656,7 +744,7 @@ mod tests {
             assert_eq!(m.key(sc::HANGUL_ALT, false, true), vec![Action::ToggleInputSource]);
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        // 같은 누름이 두 번 들어온 경우(150ms 안)는 한 번만
+        // 같은 누름의 별칭 코드가 연이어 오면 한 번만
         assert_eq!(m.key(sc::HANGUL, false, true), vec![Action::ToggleInputSource]);
         assert!(m.key(sc::HANGUL_ALT, false, true).is_empty());
         // 뗌이 와도 문제없다

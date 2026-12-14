@@ -4,12 +4,9 @@
 APP="/Applications/M_RDP.app"
 CONSOLE_USER="$(stat -f %Su /dev/console)"
 
-# 예전 업데이트에서 남은 숨김 앱 정리
-rm -rf /Applications/.M_RDP-* 2>/dev/null || true
-
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
   # 앱을 사용자 소유로: 다음 업데이트부터 암호 없이 바꿔 끼울 수 있다
-  chown -R "$CONSOLE_USER":admin "$APP" 2>/dev/null || true
+  chown -Rh "$CONSOLE_USER":admin "$APP" 2>/dev/null || true
   USER_ID="$(id -u "$CONSOLE_USER")"
   launchctl asuser "$USER_ID" sudo -u "$CONSOLE_USER" /usr/bin/open "$APP" || true
 fi

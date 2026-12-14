@@ -28,12 +28,13 @@ typedef struct {
     bool right_alt_is_hangul;
     void *ctx;
     mrdp_ui_callback on_ui;
+    void (*on_keys)(void *batch);
     mrdp_state_callback on_state;
     /* Windows에서 복사한 텍스트(UTF-8)를 Mac 클립보드에 넣는다 */
-    void (*on_clipboard)(void *ctx, const char *text);
+    void (*on_clipboard)(void *ctx, const char *text, uint64_t epoch);
     bool clipboard_sync;
     /* Windows에서 복사한 그림(CF_DIB)을 Mac 클립보드에 넣는다 */
-    void (*on_clipboard_image)(void *ctx, const uint8_t *data, size_t len);
+    void (*on_clipboard_image)(void *ctx, const uint8_t *data, size_t len, uint64_t epoch);
 } MrdpConfig;
 
 /* 보낼 화면 안에서 Mac 화면이 놓일 자리 */
@@ -44,14 +45,24 @@ void mrdp_clipboard_set_local(const char *text, const uint8_t *dib, size_t len);
 /* Mac 해상도 맞추기 */
 void mrdp_set_display_modes(const uint32_t *pairs, size_t count);
 void mrdp_set_match_display_mode(bool on);
+void mrdp_set_fill_height(bool on);
 void mrdp_wanted_mode(uint32_t *width, uint32_t *height);
 
 /* 클립보드 동기화 */
 void mrdp_set_clipboard_sync(bool on);
+uint64_t mrdp_clipboard_epoch(void);
+uint32_t mrdp_active_ipv4(void);
 void mrdp_clipboard_set_local_text(const char *text);
 
 int32_t mrdp_start(const MrdpConfig *config);
 void mrdp_stop(void);
+void mrdp_post_keys(void *batch);
+// 0 normal, 1 Control+horizontal arrow, 2 reset, 3 key release
+int32_t mrdp_input_kind(const void *batch);
+bool mrdp_is_paste(const void *batch);
+bool mrdp_is_copy_or_cut(const void *batch);
+void mrdp_discard_keys(void *batch);
+void mrdp_refresh_screen(void);
 void mrdp_set_credentials(const char *username, const char *password);
 void mrdp_push_frame(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t stride);
 void mrdp_set_desktop_size(uint32_t width, uint32_t height);

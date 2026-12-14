@@ -1,13 +1,14 @@
 //! 연결 하나의 입력 상태(키 변환 엔진, 마우스)와 Swift 쪽으로 가는 콜백.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_server::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
 use tracing::{debug, info};
 
 use crate::inject::{self, Button, Mouse, UiRequest};
-use crate::keymap::{Config, KeyMapper};
+use crate::keymap::{Action, Config, KeyMapper};
 
 /// Swift 쪽 콜백 요청 코드
 pub const UI_TOGGLE_INPUT_SOURCE: i32 = 1;
@@ -19,6 +20,28 @@ pub const STATE_LISTENING: i32 = 0;
 pub const STATE_CONNECTED: i32 = 1;
 pub const STATE_ERROR: i32 = 2;
 
+// Route focus-changing pointer events through the same FIFO as shortcuts.
+pub(crate) enum InputBatch {
+    Keys(Vec<Action>),
+    Pointer(Arc<Session>, MouseEvent, u64, u64),
+    ReleasePointer(Arc<Session>),
+}
+
+impl InputBatch {
+    pub(crate) fn post(self) {
+        match self {
+            Self::Keys(keys) => inject::perform(keys, &|_| unreachable!("UI actions use on_ui")),
+            Self::Pointer(session, event, flags, generation) => session.post_mouse(event, flags, generation),
+            Self::ReleasePointer(session) => {
+                let mut i = session.lock();
+                i.mouse.release_all();
+                i.pan = EdgePan::default();
+            }
+        }
+    }
+}
+
+pub type KeyCallback = extern "C" fn(*mut c_void);
 pub type UiCallback = extern "C" fn(ctx: *mut c_void, request: i32);
 pub type StateCallback = extern "C" fn(ctx: *mut c_void, state: i32);
 
@@ -26,6 +49,7 @@ pub type StateCallback = extern "C" fn(ctx: *mut c_void, state: i32);
 pub struct Callbacks {
     pub ctx: *mut c_void,
     pub on_ui: Option<UiCallback>,
+    pub on_keys: Option<KeyCallback>,
     pub on_state: Option<StateCallback>,
 }
 
@@ -47,11 +71,93 @@ impl Callbacks {
     }
 }
 
+#[derive(Default)]
+struct EdgePan {
+    pointer: Option<(u16, u16)>,
+    direction: i8,
+    next: Option<Instant>,
+}
+
+impl EdgePan {
+    fn step(&mut self, width: u16, limit: u16, left: u16, now: Instant) -> u16 {
+        let Some((x, _)) = self.pointer else { return left };
+        let dir = if x < 12 { -1 } else if x >= width.saturating_sub(12) { 1 } else { 0 };
+        if dir != self.direction {
+            self.direction = dir;
+            self.next = Some(now + Duration::from_millis(220));
+        }
+        if dir == 0 || self.next.is_none_or(|at| now < at) { return left; }
+        self.next = Some(now + Duration::from_millis(95));
+        let delta = (width / 12).clamp(16, 112);
+        if dir < 0 { left.saturating_sub(delta) } else { left.saturating_add(delta).min(limit) }
+    }
+}
+
+// Aggregate counts only. Do not log typed keys, text, or pointer coordinates.
+#[derive(Default, Debug)]
+struct InputCounts {
+    ctrl_down: u64,
+    ctrl_up: u64,
+    ctrl_repeats: u64,
+    command_chords: u64,
+    pointer_moves: u64,
+    button_down: u64,
+    button_up: u64,
+    wheel: u64,
+    dispatched: u64,
+    handled: u64,
+}
+
+const MODIFIER_IDLE: Duration = Duration::from_secs(30);
+
 struct Input {
+    generation: u64,
+    counts: InputCounts,
+    report_pending: bool,
+    idle_pending: bool,
+    last_event: Instant,
+    ctrl_seen: [Option<Instant>; 2],
+    pan: EdgePan,
     mapper: KeyMapper,
     mouse: Mouse,
     /// 클라이언트 좌표 → Mac 포인트 (여백·배율)
     map: crate::display::PointerMap,
+}
+
+impl Input {
+    // mstsc can repeat Ctrl at ~30 Hz without any other input. These packets
+    // must not indefinitely renew a stuck modifier, including after expiry.
+    fn ctrl_repeat(&mut self, event: &KeyboardEvent, now: Instant) -> bool {
+        match *event {
+            KeyboardEvent::Pressed { code: 0x1d, extended } => {
+                let previous = self.ctrl_seen[extended as usize].replace(now);
+                if previous.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+                    self.counts.ctrl_repeats += 1;
+                    return true;
+                }
+                self.counts.ctrl_down += 1;
+            }
+            KeyboardEvent::Released { code: 0x1d, extended } => {
+                self.ctrl_seen[extended as usize] = None;
+                self.counts.ctrl_up += 1;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    // A client can lose a modifier-up (e.g. host desktop switching) without
+    // sending Synchronize. Keep active chords and drags alive on every event.
+    fn resume_input(&mut self, now: Instant) -> Vec<Action> {
+        let gap = now.saturating_duration_since(self.last_event);
+        self.last_event = now;
+        if gap >= MODIFIER_IDLE && self.mapper.flags() != 0 {
+            info!("releasing stale modifiers after input idle");
+            self.mapper.release_all()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 pub struct Session {
@@ -74,7 +180,7 @@ impl Session {
     pub fn new(cb: Callbacks, config: Config) -> Self {
         Self {
             cb,
-            input: Mutex::new(Input { mapper: KeyMapper::new(config), mouse: Mouse::default(), map: Default::default() }),
+            input: Mutex::new(Input { generation: 0, counts: InputCounts::default(), report_pending: false, idle_pending: false, last_event: Instant::now(), ctrl_seen: [None; 2], pan: EdgePan::default(), mapper: KeyMapper::new(config), mouse: Mouse::default(), map: Default::default() }),
             terminal_apps: Mutex::new(DEFAULT_TERMINAL_APPS.iter().map(|s| (*s).to_owned()).collect()),
         }
     }
@@ -87,28 +193,112 @@ impl Session {
         self.cb.state(state);
     }
 
+    // Lost modifier-up followed by silence must not latch Command on the Mac.
+    // One weak timer per session, rechecking the most recent real input.
+    fn watch_modifiers(self: &Arc<Self>) {
+        let mut state = self.lock();
+        if state.idle_pending || state.mapper.flags() == 0 { return; }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        state.idle_pending = true;
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            loop {
+                let wait = {
+                    let Some(session) = weak.upgrade() else { return };
+                    let mut i = session.lock();
+                    if i.mapper.flags() == 0 {
+                        i.idle_pending = false;
+                        return;
+                    }
+                    let now = Instant::now();
+                    let elapsed = now.saturating_duration_since(i.last_event);
+                    if elapsed >= MODIFIER_IDLE {
+                        i.idle_pending = false;
+                        // Queue releases before another packet can press a new modifier.
+                        session.dispatch_keys(i.resume_input(now));
+                        return;
+                    }
+                    MODIFIER_IDLE - elapsed
+                };
+                tokio::time::sleep(wait).await;
+            }
+        });
+    }
+
+    fn schedule_counts(self: &Arc<Self>) {
+        let mut i = self.lock();
+        if i.report_pending { return; }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return; };
+        i.report_pending = true;
+        let generation = i.generation;
+        let session = Arc::downgrade(self);
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Some(session) = session.upgrade() {
+                let mut i = session.lock();
+                if generation != i.generation { return; }
+                info!(counts = ?i.counts, "session input totals");
+                i.report_pending = false;
+            }
+        });
+    }
+
     pub fn on_connected(&self) {
+        // Input can arrive before the display subscribes to updates.
+        // Reset at disconnect so queued and completed counts stay paired.
         info!("client connected");
         // Mac Caps Lock은 항상 꺼진 상태에서 시작한다 (PLAN.md 4.3).
         self.cb.ui(UI_CAPS_LOCK_OFF);
         self.cb.state(STATE_CONNECTED);
     }
 
-    pub fn on_disconnected(&self) {
+    pub fn on_disconnected(self: &Arc<Self>) {
         info!("client disconnected");
+        {
+            let mut i = self.lock();
+            i.generation = i.generation.wrapping_add(1);
+            i.counts = InputCounts::default();
+            i.report_pending = false;
+        }
         self.release_all();
         self.cb.state(STATE_LISTENING);
     }
 
-    pub fn release_all(&self) {
-        let mut i = self.lock();
-        let actions = i.mapper.release_all();
-        inject::perform(actions, &|r| self.ui(r));
-        i.mouse.release_all();
+    pub fn release_all(self: &Arc<Self>) {
+        let actions = {
+            let mut i = self.lock();
+            i.ctrl_seen = [None; 2];
+            i.mapper.release_all()
+        };
+        self.dispatch_keys(actions);
+        self.dispatch_batch(InputBatch::ReleasePointer(self.clone()));
+    }
+
+    fn dispatch_batch(&self, batch: InputBatch) {
+        if let Some(post) = self.cb.on_keys {
+            post(Box::into_raw(Box::new(batch)).cast());
+        } else {
+            batch.post();
+        }
     }
 
     pub fn set_pointer_map(&self, map: crate::display::PointerMap) {
-        self.lock().map = map;
+        let mut i = self.lock();
+        i.map = map;
+        i.pan = EdgePan::default();
+    }
+
+    pub fn pan(&self, width: u16, limit: u16, left: &mut u16) -> bool {
+        let mut i = self.lock();
+        let new = i.pan.step(width, limit, *left, Instant::now());
+        if new == *left { return false; }
+        *left = new;
+        i.map.ox = -f64::from(new);
+        if let Some((x, y)) = i.pan.pointer {
+            let (px, py) = i.map.point(f64::from(x), f64::from(y));
+            i.mouse.move_to(px, py);
+        }
+        true
     }
 
     pub fn set_frontmost_app(&self, bundle_id: &str) {
@@ -122,6 +312,17 @@ impl Session {
 
     pub fn set_terminal_apps(&self, apps: Vec<String>) {
         *self.terminal_apps.lock().unwrap_or_else(|e| e.into_inner()) = apps;
+    }
+
+    // Both callbacks enqueue on the same serial main queue. Never block
+    // the RDP thread waiting for the main thread (stop joins this thread).
+    fn dispatch_keys(&self, actions: Vec<Action>) {
+        if actions.is_empty() { return; }
+        match actions.as_slice() {
+            [Action::ToggleInputSource] => self.ui(UiRequest::ToggleInputSource),
+            [Action::ToggleCapsLock] => self.ui(UiRequest::ToggleCapsLock),
+            _ => self.dispatch_batch(InputBatch::Keys(actions)),
+        }
     }
 
     fn ui(&self, r: UiRequest) {
@@ -148,9 +349,26 @@ impl RdpServerInputHandler for InputHandler {
                 let down = matches!(event, KeyboardEvent::Pressed { .. });
                 info!(code = format_args!("{code:#04x}"), extended, down, "ime key");
             }
-            KeyboardEvent::Synchronize(flags) => info!(?flags, "synchronize"),
+            KeyboardEvent::Synchronize(flags) => {
+                info!(?flags, "synchronize");
+                // Button-up can be lost when the client loses focus mid-drag.
+                s.release_all();
+                return;
+            }
             _ => {}
         }
+        // Release separately: a subsequent IME toggle needs its own UI callback.
+        let now = Instant::now();
+        let (stale, repeat) = {
+            let mut i = s.lock();
+            let repeat = i.ctrl_repeat(&event, now);
+            if repeat && now.saturating_duration_since(i.last_event) < MODIFIER_IDLE {
+                return;
+            }
+            (i.resume_input(now), repeat)
+        };
+        s.dispatch_keys(stale);
+        if repeat { return; }
         let actions = {
             let mut i = s.lock();
             match event {
@@ -160,25 +378,56 @@ impl RdpServerInputHandler for InputHandler {
                 KeyboardEvent::UnicodeReleased(ch) => i.mapper.unicode(ch, false),
                 // 포커스가 돌아올 때 오는 동기화: 그 사이 뗀 키가 눌린 채 남지 않도록 모두 뗀다.
                 // 토글 키(Caps Lock) 상태는 무시한다 — Mac Caps Lock은 서버가 관리한다.
-                KeyboardEvent::Synchronize(_) => i.mapper.release_all(),
+                KeyboardEvent::Synchronize(_) => unreachable!("handled before locking"),
             }
         };
-        inject::perform(actions, &|r| s.ui(r));
+        if actions.iter().any(|a| matches!(a, Action::Key { down: true, flags, .. }
+            if flags & crate::keymap::flags::COMMAND != 0)) {
+            s.lock().counts.command_chords += 1;
+        }
+        let watch = actions.iter().any(|a| matches!(a, Action::Modifier { down: true, .. }));
+        s.dispatch_keys(actions);
+        if watch { s.watch_modifiers(); }
+        s.schedule_counts();
     }
 
     fn mouse(&mut self, event: MouseEvent) {
-        let mut i = self.0.lock();
+        // Key-up may already have arrived when the main queue processes a click.
+        let (stale, flags, generation) = {
+            let mut i = self.0.lock();
+            i.counts.dispatched += 1;
+            match event {
+                MouseEvent::Move { .. } | MouseEvent::RelMove { .. } => i.counts.pointer_moves += 1,
+                MouseEvent::VerticalScroll { .. } | MouseEvent::Scroll { .. } => i.counts.wheel += 1,
+                MouseEvent::LeftPressed | MouseEvent::RightPressed | MouseEvent::MiddlePressed
+                    | MouseEvent::Button4Pressed | MouseEvent::Button5Pressed => i.counts.button_down += 1,
+                _ => i.counts.button_up += 1,
+            }
+            let stale = i.resume_input(Instant::now());
+            (stale, i.mapper.flags(), i.generation)
+        };
+        self.0.dispatch_keys(stale);
+        self.0.dispatch_batch(InputBatch::Pointer(self.0.clone(), event, flags, generation));
+        self.0.schedule_counts();
+    }
+}
+
+impl Session {
+    fn post_mouse(&self, event: MouseEvent, flags: u64, generation: u64) {
+        let mut i = self.lock();
+        if generation != i.generation { return; }
+        i.counts.handled += 1;
         let map = i.map;
         let m = &mut i.mouse;
+        m.set_modifiers(flags);
         match event {
             MouseEvent::Move { x, y } => {
-                // 가로 휠 이벤트가 (0,0) 이동으로 해석되는 경우를 막는다: 멀리서 (0,0)으로 한 번에 튀는 이동은 무시.
-                let (cx, cy) = m.current_position();
-                if x == 0 && y == 0 && (cx > 64.0 || cy > 64.0) {
-                    return;
-                }
                 let (px, py) = map.point(f64::from(x), f64::from(y));
-                m.move_to(px, py);
+                // Avoid a spurious drag when button-up repeats the last position.
+                if m.current_position() != (px, py) || i.pan.pointer.is_none() {
+                    i.mouse.move_to(px, py);
+                }
+                i.pan.pointer = Some((x, y));
             }
             MouseEvent::RelMove { x, y } => {
                 let (cx, cy) = m.current_position();
@@ -186,6 +435,7 @@ impl RdpServerInputHandler for InputHandler {
                     (cx + f64::from(x) * map.sx).clamp(0.0, map.max_x),
                     (cy + f64::from(y) * map.sy).clamp(0.0, map.max_y),
                 );
+                i.pan = EdgePan::default();
             }
             MouseEvent::LeftPressed => m.button(Button::Left, true),
             MouseEvent::LeftReleased => m.button(Button::Left, false),
@@ -200,5 +450,200 @@ impl RdpServerInputHandler for InputHandler {
             MouseEvent::VerticalScroll { value } => m.wheel(i32::from(value)),
             MouseEvent::Scroll { x, y } => m.scroll_pixels(x, y),
         }
+    }
+}
+
+#[test]
+fn edge_pan_waits_stops_and_reaches_both_edges() {
+    let mut pan = EdgePan::default();
+    let start = Instant::now();
+    let mut left = 380;
+    for (t, x, expected) in [(0, 1079, 380), (200, 1079, 380), (230, 1079, 470), (340, 600, 470)] {
+        pan.pointer = Some((x, 500));
+        left = pan.step(1080, 760, left, start + Duration::from_millis(t));
+        assert_eq!(left, expected);
+    }
+    for (x, offset, end) in [(1079, 500, 760), (0, 2400, 0)] {
+        pan.pointer = Some((x, 500));
+        for n in 0..16 {
+            left = pan.step(1080, 760, left, start + Duration::from_millis(offset + n * 100));
+        }
+        assert_eq!(left, end);
+    }
+}
+
+#[cfg(test)]
+mod ordering {
+    use super::*;
+    use std::sync::Mutex;
+
+    static EVENTS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+    extern "C" fn ui(_: *mut c_void, request: i32) {
+        EVENTS.lock().unwrap().push(request);
+    }
+    extern "C" fn key(batch: *mut c_void) {
+        let batch = unsafe { Box::from_raw(batch.cast::<InputBatch>()) };
+        let code = match *batch {
+            InputBatch::Keys(ref keys) => match keys.first() {
+                Some(Action::Key { code: 6, down: true, flags: crate::keymap::flags::COMMAND }) => 30,
+                Some(Action::Key { down, .. }) => if *down { 10 } else { 11 },
+                _ => return,
+            },
+            InputBatch::Pointer(_, MouseEvent::LeftPressed, crate::keymap::flags::SHIFT, _) => 23,
+            InputBatch::Pointer(_, MouseEvent::LeftPressed, 0, _) => 20,
+            InputBatch::Pointer(_, MouseEvent::LeftReleased, 0, _) => 21,
+            InputBatch::ReleasePointer(_) => 22,
+            _ => return,
+        };
+        EVENTS.lock().unwrap().push(code);
+    }
+
+    #[test]
+    fn pointer_queued_before_display_start_is_counted_but_not_replayed_after_disconnect() {
+        static QUEUE: Mutex<Vec<InputBatch>> = Mutex::new(Vec::new());
+        extern "C" fn enqueue(batch: *mut c_void) {
+            QUEUE.lock().unwrap().push(*unsafe { Box::from_raw(batch.cast::<InputBatch>()) });
+        }
+        let s = Arc::new(Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: Some(enqueue), on_state: None,
+        }, Config::default()));
+        let mut h = InputHandler(s.clone());
+        h.mouse(MouseEvent::LeftReleased);
+        s.on_connected();
+        QUEUE.lock().unwrap().remove(0).post();
+        let counts = || { let i = s.lock(); (i.counts.dispatched, i.counts.handled) };
+        assert_eq!(counts(), (1, 1));
+        h.mouse(MouseEvent::RightReleased);
+        s.on_disconnected();
+        s.on_connected();
+        for event in QUEUE.lock().unwrap().drain(..) { event.post(); }
+        assert_eq!(counts(), (0, 0));
+    }
+
+    #[test]
+    fn lost_ctrl_release_expires_after_idle_but_not_during_active_chords() {
+        let s = Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: None, on_state: None,
+        }, Config::default());
+        let mut i = s.lock();
+        let start = i.last_event;
+        i.mapper.key(0x1d, false, true);
+        for seconds in [20, 40, 60] {
+            assert!(i.resume_input(start + Duration::from_secs(seconds)).is_empty());
+            assert_eq!(i.mapper.flags(), crate::keymap::flags::COMMAND);
+        }
+        let released = i.resume_input(start + Duration::from_secs(90));
+        assert!(matches!(released.as_slice(), [Action::Modifier { down: false, flags: 0, .. }]));
+        assert!(matches!(i.mapper.key(0x2c, false, true).as_slice(), [Action::Key { down: true, flags: 0, .. }]));
+        assert!(i.mapper.key(0x1d, false, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn silent_client_releases_ctrl_without_another_packet() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RELEASES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn track(batch: *mut c_void) {
+            let batch = unsafe { Box::from_raw(batch.cast::<InputBatch>()) };
+            if let InputBatch::Keys(keys) = *batch {
+                if matches!(keys.as_slice(), [Action::Modifier { down: false, flags: 0, .. }]) {
+                    RELEASES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let s = Arc::new(Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: Some(track), on_state: None,
+        }, Config::default()));
+        let mut h = InputHandler(s.clone());
+        h.keyboard(KeyboardEvent::Pressed { code: 0x1d, extended: false });
+        s.lock().last_event = Instant::now() - Duration::from_secs(31);
+        tokio::task::yield_now().await;
+        assert_eq!(s.lock().mapper.flags(), 0);
+        h.keyboard(KeyboardEvent::Released { code: 0x1d, extended: false });
+        assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ctrl_repeat_storm_expires_and_next_chord_works() {
+        extern "C" fn discard(batch: *mut c_void) {
+            drop(unsafe { Box::from_raw(batch.cast::<InputBatch>()) });
+        }
+        let s = Arc::new(Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: Some(discard), on_state: None,
+        }, Config::default()));
+        let mut h = InputHandler(s.clone());
+        let ctrl = || KeyboardEvent::Pressed { code: 0x1d, extended: false };
+        h.keyboard(ctrl());
+        let initial = s.lock().last_event;
+        for _ in 0..100 { h.keyboard(ctrl()); }
+        assert_eq!(s.lock().last_event, initial);
+        s.lock().last_event = initial - Duration::from_secs(31);
+        h.keyboard(ctrl());
+        h.keyboard(ctrl());
+        assert_eq!(s.lock().mapper.flags(), 0);
+        assert_eq!(s.lock().counts.ctrl_repeats, 102);
+        h.keyboard(KeyboardEvent::Released { code: 0x1d, extended: false });
+        h.keyboard(ctrl());
+        h.keyboard(KeyboardEvent::Pressed { code: 0x2c, extended: false });
+        assert_eq!(s.lock().counts.command_chords, 1);
+        assert_eq!(s.lock().counts.ctrl_down, 2);
+    }
+
+    #[test]
+    fn repeated_edit_bursts_survive_focus_and_ctrl_repeats() {
+        extern "C" fn discard(batch: *mut c_void) {
+            drop(unsafe { Box::from_raw(batch.cast::<InputBatch>()) });
+        }
+        let s = Arc::new(Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: Some(discard), on_state: None,
+        }, Config::default()));
+        let mut h = InputHandler(s.clone());
+        for n in 0..100 {
+            h.keyboard(KeyboardEvent::Synchronize(ironrdp_pdu::input::fast_path::SynchronizeFlags::empty()));
+            for (code, ch) in [(0x2c, 'z'), (0x1e, 'a'), (0x2e, 'c'), (0x2d, 'x'), (0x2f, 'v')] {
+                for _ in 0..3 {
+                    h.keyboard(KeyboardEvent::Pressed { code: 0x1d, extended: n % 2 == 0 });
+                }
+                if n % 3 == 0 {
+                    h.keyboard(KeyboardEvent::Pressed { code, extended: false });
+                } else {
+                    h.keyboard(KeyboardEvent::UnicodePressed(ch as u16));
+                }
+                h.keyboard(KeyboardEvent::Released { code: 0x1d, extended: n % 2 == 0 });
+                if n % 3 == 1 {
+                    h.keyboard(KeyboardEvent::UnicodeReleased(ch as u16));
+                } else {
+                    h.keyboard(KeyboardEvent::Released { code, extended: false });
+                }
+                assert_eq!(s.lock().mapper.flags(), 0);
+            }
+        }
+        let i = s.lock();
+        assert_eq!(i.counts.command_chords, 500);
+        assert_eq!(i.counts.ctrl_repeats, 1000);
+    }
+
+    #[test]
+    fn input_source_and_keyboard_batches_have_one_order() {
+        let session = Arc::new(Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: Some(ui), on_keys: Some(key), on_state: None,
+        }, Config::default()));
+        let mut handler = InputHandler(session);
+        for code in [0x3a, 0x22, 0x3a, 0x25] {
+            handler.keyboard(KeyboardEvent::Pressed { code, extended: false });
+            handler.keyboard(KeyboardEvent::Released { code, extended: false });
+        }
+        handler.mouse(MouseEvent::LeftPressed);
+        handler.mouse(MouseEvent::LeftReleased);
+        for code in [0x1d, 0x2c] {
+            handler.keyboard(KeyboardEvent::Pressed { code, extended: false });
+        }
+        handler.keyboard(KeyboardEvent::Synchronize(ironrdp_pdu::input::fast_path::SynchronizeFlags::empty()));
+        handler.keyboard(KeyboardEvent::Pressed { code: 0x2a, extended: false });
+        handler.mouse(MouseEvent::LeftPressed);
+        handler.keyboard(KeyboardEvent::Synchronize(ironrdp_pdu::input::fast_path::SynchronizeFlags::empty()));
+        handler.mouse(MouseEvent::LeftPressed);
+        handler.mouse(MouseEvent::LeftReleased);
+        assert_eq!(*EVENTS.lock().unwrap(), [UI_TOGGLE_INPUT_SOURCE, 10, 11, UI_TOGGLE_INPUT_SOURCE, 10, 11, 20, 21, 30, 11, 22, 23, 22, 20, 21]);
     }
 }

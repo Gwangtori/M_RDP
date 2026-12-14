@@ -44,6 +44,7 @@ struct ClientLog {
     remote_formats: Vec<ClipboardFormatId>,
     data_requested: Option<ClipboardFormatId>,
     received_text: Option<String>,
+    received_data: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -63,7 +64,8 @@ impl CliprdrBackend for ClientBackend {
     }
     fn on_format_data_request(&mut self, r: FormatDataRequest) { self.0.lock().unwrap().data_requested = Some(r.format); }
     fn on_format_data_response(&mut self, r: FormatDataResponse<'_>) {
-        self.0.lock().unwrap().received_text = r.to_unicode_string().ok();
+        self.0.lock().unwrap().received_data = r.data().to_vec();
+        if r.data().len() < 1024 { self.0.lock().unwrap().received_text = r.to_unicode_string().ok(); }
     }
     fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
     fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
@@ -79,7 +81,7 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn start_server(port: u16, hub: Arc<ClipboardHub>, to_mac: Arc<Mutex<Vec<String>>>) {
+fn start_server(port: u16, hub: Arc<ClipboardHub>, to_mac: Arc<Mutex<Vec<String>>>, image_sink: mrdp_core::clipboard::ImageSink) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_env("TEST_LOG"))
         .with_test_writer()
@@ -95,23 +97,24 @@ fn start_server(port: u16, hub: Arc<ClipboardHub>, to_mac: Arc<Mutex<Vec<String>
             let stride = usize::from(W) * 4;
             store.push_frame(Frame { width: W, height: H, stride, data: vec![0x80; stride * usize::from(H)].into() });
             let session = Arc::new(Session::new(
-                Callbacks { ctx: std::ptr::null_mut(), on_ui: None, on_state: None },
+                Callbacks { ctx: std::ptr::null_mut(), on_ui: None, on_keys: None, on_state: None },
                 Config::default(),
             ));
-            let sink: mrdp_core::clipboard::TextSink = Arc::new(move |t| to_mac.lock().unwrap().push(t));
+            let sink: mrdp_core::clipboard::TextSink = Arc::new(move |t, _| to_mac.lock().unwrap().push(t));
             let mut server = RdpServer::builder()
                 .with_addr(SocketAddr::from(([127, 0, 0, 1], port)))
                 .with_hybrid(acceptor, identity.pub_key)
                 .with_input_handler(NoInput)
                 .with_display_handler(Display { store, session, send_cursor_shape: false })
-                .with_cliprdr_factory(Some(Box::new(Factory { hub, sink, image_sink: None })))
+                .with_cliprdr_factory(Some(Box::new(Factory { hub, sink, image_sink: Some(image_sink) })))
                 .build();
             server.set_credentials(Some(Credentials {
                 username: USER.into(),
                 password: mrdp_core::nt_hash_secret(PASS),
                 domain: None,
             }));
-            let _ = server.run().await;
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            mrdp_core::serve(&mut server, addr, Arc::new(tokio::sync::Notify::new())).await.unwrap();
         });
     });
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -225,7 +228,10 @@ fn clipboard_both_directions() {
     let port = free_port();
     let hub = ClipboardHub::new(true);
     let to_mac = Arc::new(Mutex::new(Vec::<String>::new()));
-    start_server(port, Arc::clone(&hub), Arc::clone(&to_mac));
+    let images = Arc::new(Mutex::new(Vec::new()));
+    let dest = Arc::clone(&images);
+    start_server(port, Arc::clone(&hub), Arc::clone(&to_mac),
+        Arc::new(move |dib, _| dest.lock().unwrap().push(dib)));
 
     let log = Arc::new(Mutex::new(ClientLog::default()));
     let (result, mut framed) = connect(port, Arc::clone(&log));
@@ -264,7 +270,7 @@ fn clipboard_both_directions() {
     let msgs = st
         .get_svc_processor_mut::<CliprdrClient>()
         .unwrap()
-        .submit_format_data(OwnedFormatDataResponse::new_unicode_string("윈도우에서 복사 ✓"))
+        .submit_format_data(OwnedFormatDataResponse::new_unicode_string("윈도우에서 복사 ✓\r\n다음 줄 📷"))
         .unwrap();
     let bytes = st.process_svc_processor_messages(msgs).unwrap();
     send(&mut framed, bytes);
@@ -272,10 +278,10 @@ fn clipboard_both_directions() {
         pump(&mut st, &mut framed, &mut image, 10, || !to_mac.lock().unwrap().is_empty()),
         "Mac 쪽에 텍스트가 오지 않음"
     );
-    assert_eq!(to_mac.lock().unwrap()[0], "윈도우에서 복사 ✓");
+    assert_eq!(to_mac.lock().unwrap()[0], "윈도우에서 복사 ✓\n다음 줄 📷");
 
     // 3) Mac → Windows: Mac 클립보드가 바뀌면 클라이언트에 형식 목록이 가야 한다.
-    hub.set_local_text("맥에서 복사 ✓".into());
+    hub.set_local_text("맥에서 복사 ✓\n두 번째 줄".into());
     assert!(
         pump(&mut st, &mut framed, &mut image, 10, || log
             .lock()
@@ -296,7 +302,51 @@ fn clipboard_both_directions() {
         pump(&mut st, &mut framed, &mut image, 10, || log.lock().unwrap().received_text.is_some()),
         "Windows 쪽에 텍스트가 오지 않음"
     );
-    assert_eq!(log.lock().unwrap().received_text.as_deref(), Some("맥에서 복사 ✓"));
+    assert_eq!(log.lock().unwrap().received_text.as_deref(), Some("맥에서 복사 ✓\r\n두 번째 줄"));
+
+    // 4K capture crosses thousands of static channel fragments.
+    let mut dib = vec![0u8; 40];
+    dib[0] = 40;
+    dib[4..8].copy_from_slice(&3840u32.to_le_bytes());
+    dib[8..12].copy_from_slice(&2160u32.to_le_bytes());
+    dib[12] = 1;
+    dib[14] = 32;
+    dib[20..24].copy_from_slice(&(3840u32 * 2160 * 4).to_le_bytes());
+    dib.resize(40 + 3840 * 2160 * 4, 255);
+    for (i, p) in dib[40..].chunks_exact_mut(4).enumerate() {
+        p[0] = i as u8;
+        p[1] = (i / 3840) as u8;
+    }
+    let format = ClipboardFormatId::CF_DIB;
+    let msgs = st.get_svc_processor_mut::<CliprdrClient>().unwrap()
+        .initiate_copy(&[ClipboardFormat::new(format)]).unwrap();
+    send(&mut framed, st.process_svc_processor_messages(msgs).unwrap());
+    assert!(pump(&mut st, &mut framed, &mut image, 10, ||
+        log.lock().unwrap().data_requested == Some(format)));
+    let msgs = st.get_svc_processor_mut::<CliprdrClient>().unwrap()
+        .submit_format_data(OwnedFormatDataResponse::new_data(dib.clone())).unwrap();
+    send(&mut framed, st.process_svc_processor_messages(msgs).unwrap());
+    assert!(pump(&mut st, &mut framed, &mut image, 10, || !images.lock().unwrap().is_empty()));
+    assert_eq!(images.lock().unwrap()[0], dib);
+    dib[40] = 77;
+    hub.set_local(None, Some(dib.clone()));
+    assert!(pump(&mut st, &mut framed, &mut image, 10, ||
+        log.lock().unwrap().remote_formats.contains(&format)));
+    let msgs = st.get_svc_processor_mut::<CliprdrClient>().unwrap().initiate_paste(format).unwrap();
+    send(&mut framed, st.process_svc_processor_messages(msgs).unwrap());
+    assert!(pump(&mut st, &mut framed, &mut image, 30, || log.lock().unwrap().received_data == dib));
+    // Same connection must still accept text after both large transfers.
+    log.lock().unwrap().data_requested = None;
+    let text = ClipboardFormatId::CF_UNICODETEXT;
+    let msgs = st.get_svc_processor_mut::<CliprdrClient>().unwrap()
+        .initiate_copy(&[ClipboardFormat::new(text)]).unwrap();
+    send(&mut framed, st.process_svc_processor_messages(msgs).unwrap());
+    assert!(pump(&mut st, &mut framed, &mut image, 10, || log.lock().unwrap().data_requested == Some(text)));
+    let msgs = st.get_svc_processor_mut::<CliprdrClient>().unwrap()
+        .submit_format_data(OwnedFormatDataResponse::new_unicode_string("다시 텍스트")).unwrap();
+    send(&mut framed, st.process_svc_processor_messages(msgs).unwrap());
+    assert!(pump(&mut st, &mut framed, &mut image, 10, ||
+        to_mac.lock().unwrap().last().is_some_and(|s| s == "다시 텍스트")));
 }
 
 mod danger {

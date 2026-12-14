@@ -1,3 +1,4 @@
+import CMRDPCore
 import AppKit
 import ServiceManagement
 
@@ -48,14 +49,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateIcon() {
-        let symbol: String
+        let button = statusItem.button
         switch server.state {
-        case .connected: symbol = "display.and.arrow.down"
-        case .listening: symbol = "display"
-        case .error, .needsAccount: symbol = "exclamationmark.triangle"
-        case .stopped: symbol = "display.trianglebadge.exclamationmark"
+        case .listening: button?.image = AppMark.menu(connected: false)
+        case .connected: button?.image = AppMark.menu(connected: true)
+        case .error, .needsAccount, .stopped:
+            button?.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "M_RDP")
         }
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "M_RDP")
         // 새 버전이 있으면 메뉴바 아이콘 옆에 파란 점과 "업데이트"를 붙인다.
         if case .available = model.update {
             let t = NSMutableAttributedString(string: " ●", attributes: [
@@ -111,6 +111,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateIcon()
             self?.panel.fitSize()
         }
+        model.onFillHeight = { on in
+            ServerController.fillHeight = on
+            mrdp_set_fill_height(on)
+        }
         model.onMatchResolution = { [weak self] on in
             self?.server.setMatchResolution(on)
         }
@@ -159,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSSound.beep()
             }
         }
+        model.onRefreshScreen = { mrdp_refresh_screen() }
         model.onRestart = { [weak self] in self?.server.restart() }
         model.onQuit = { NSApp.terminate(nil) }
     }

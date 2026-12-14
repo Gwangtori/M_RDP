@@ -117,6 +117,8 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         model.onClose = { [weak self] in self?.close() }
         let host = NSHostingView(rootView: SetupView(model: model))
         host.sizingOptions = [.preferredContentSize]
+        // Header already reserves the title bar in this full-size content view.
+        host.safeAreaRegions = []
         window.contentView = host
         window.center()
         closeHandler = onClose
@@ -183,15 +185,19 @@ private struct Header: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(LinearGradient(colors: gradient, startPoint: .top, endPoint: .bottom))
-                    .frame(width: 64, height: 64)
-                    .shadow(color: gradient[1].opacity(0.3), radius: 8, y: 4)
-                Image(systemName: icon)
-                    .font(.system(size: 28, weight: model.page == .done ? .bold : .medium))
-                    .foregroundStyle(.white)
-            }
+            Image(nsImage: AppMark.icon)
+                .resizable()
+                .frame(width: 72, height: 72)
+                .accessibilityLabel("M_RDP")
+                .overlay(alignment: .bottomLeading) {
+                    Image(systemName: icon)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 26, height: 26)
+                        .background(Color(red: 0.12, green: 0.42, blue: 0.83), in: Circle())
+                        .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
+                        .accessibilityHidden(true)
+                }
             VStack(spacing: 4) {
                 Text(title).font(.system(size: 20, weight: .semibold))
                 Text(subtitle)
@@ -206,12 +212,6 @@ private struct Header: View {
                     .padding(.top, 4)
             }
         }
-    }
-
-    private var gradient: [Color] {
-        model.page == .done
-            ? [Color(red: 0.33, green: 0.82, blue: 0.47), Color(red: 0.16, green: 0.66, blue: 0.33)]
-            : [Color(red: 0.30, green: 0.56, blue: 1.0), Color(red: 0.20, green: 0.36, blue: 0.92)]
     }
 
     private var icon: String {
@@ -410,7 +410,7 @@ private struct DonePage: View {
             VStack(alignment: .leading, spacing: 8) {
                 Step(n: 1, text: "Windows에서 **원격 데스크톱 연결**(mstsc)을 엽니다.")
                 Step(n: 2, text: "위 주소를 입력하고 연결합니다.")
-                Step(n: 3, text: "사용자 이름과 비밀번호를 입력합니다. 인증서 경고는 **예**를 누르세요.")
+                Step(n: 3, text: "전용 계정으로 로그인하고 Mac과 인증서 지문이 같을 때만 연결하세요.")
             }
             .padding(.horizontal, 4)
             Text("이 정보는 메뉴바의 M_RDP 아이콘에서 언제든 다시 볼 수 있습니다.")

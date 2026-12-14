@@ -3,7 +3,7 @@ import Foundation
 
 /// GitHub 릴리스에서 새 버전을 확인하고 설치한다.
 ///
-/// 저장소는 빌드할 때 Info.plist의 MRDPUpdateRepo("소유자/저장소")에 들어간다. 비어 있으면 기능이 꺼진다.
+/// 저장소는 빌드할 때 Info.plist의 MRDPUpdateRepo(저장소 번호 또는 "소유자/저장소")에 들어간다. 비어 있으면 기능이 꺼진다.
 /// 최신 릴리스(태그 vX.Y.Z)에 붙은 M_RDP-X.Y.Z.pkg를 받아서 관리자 암호를 묻고 설치한다.
 /// 설치 스크립트가 실행 중인 앱을 끄고 새 버전을 다시 띄운다.
 @MainActor
@@ -21,7 +21,8 @@ final class Updater {
     static let repo: String? = {
         let r = (Bundle.main.object(forInfoDictionaryKey: "MRDPUpdateRepo") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return r.contains("/") ? r : nil
+        if let id = UInt64(r), id > 0 { return "repositories/\(id)" }
+        return r.contains("/") ? "repos/\(r)" : nil
     }()
 
     static var isConfigured: Bool { repo != nil }
@@ -51,7 +52,7 @@ final class Updater {
         }
         status = .checking
         do {
-            var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
+            var req = URLRequest(url: URL(string: "https://api.github.com/\(repo)/releases/latest")!)
             req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             req.setValue("M_RDP-updater", forHTTPHeaderField: "User-Agent")
             req.timeoutInterval = 20

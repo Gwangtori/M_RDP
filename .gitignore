@@ -20,3 +20,12 @@ credential
 .claude/
 .vscode/
 .idea/
+
+# 로컬 시험 기록과 빌드 머신 정보
+/PLAN_AUDIT.md
+/DISPLAY_TEST.md
+/BLACK_TILES.md
+*.pfx
+*.mobileprovision
+*.xcuserstate
+*.dSYM/

@@ -35,6 +35,11 @@ final class ServerController {
 
     // MARK: 설정 (UserDefaults)
 
+    static var fillHeight: Bool {
+        get { UserDefaults.standard.object(forKey: "fillHeight") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "fillHeight") }
+    }
+
     static var rightAltIsHangul: Bool {
         get { UserDefaults.standard.object(forKey: "rightAltIsHangul") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "rightAltIsHangul") }
@@ -64,7 +69,10 @@ final class ServerController {
         set { UserDefaults.standard.set(newValue, forKey: "keepDisplayOn") }
     }
 
-    private let clipboard = ClipboardSync()
+    private static var nextInputWarning: UInt64 = 0
+    private static let sequencer = InputSequencer(current: InputSourceSwitcher.currentSourceID)
+    private static let inputClipboard = ClipboardSync()
+    private var clipboard: ClipboardSync { Self.inputClipboard }
 
     static var sendCursorShape: Bool {
         // 기본 꺼짐: 커서를 화면에 그려 보낸다. 모바일 RDP 앱은 서버가 보낸 커서 모양을 그리지 않아
@@ -105,25 +113,62 @@ final class ServerController {
                         on_ui: { ctx, req in
                             guard let ctx else { return }
                             let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
-                            DispatchQueue.main.async { MainActor.assumeIsolated { me.handleUI(req) } }
+                            DispatchQueue.main.async {
+                                me.clipboard.deliver(paste: false) { _ in
+                                    ServerController.sequencer.submit(0) { send in
+                                        if send { me.handleUI(req) }
+                                    }
+                                }
+                            }
+                        },
+                        on_keys: { batch in
+                            guard let batch else { return }
+                            // 포커스를 바꾸는 클릭, 한/영 전환, 키 입력을 같은 큐에서 처리한다.
+                            let address = UInt(bitPattern: batch)
+                            let queued = DispatchTime.now().uptimeNanoseconds
+                            DispatchQueue.main.async {
+                                let wait = (DispatchTime.now().uptimeNanoseconds - queued) / 1_000_000
+                                let ptr = UnsafeMutableRawPointer(bitPattern: address)
+                                let paste = mrdp_is_paste(ptr)
+                                let clipboard = ServerController.inputClipboard
+                                clipboard.deliver(paste: paste) { send in
+                                    guard send else { mrdp_discard_keys(ptr); return }
+                                    ServerController.sequencer.submit(mrdp_input_kind(ptr)) { active in
+                                        guard active else { mrdp_discard_keys(ptr); return }
+                                        if paste { clipboard.prepareRemotePaste() }
+                                        if mrdp_is_copy_or_cut(ptr) { clipboard.beginRemoteCopy() }
+                                        mrdp_post_keys(ptr)
+                                    }
+                                }
+                                if wait >= 100 && queued > ServerController.nextInputWarning {
+                                    ServerController.nextInputWarning = queued + 5_000_000_000
+                                    ServerController.log("입력 대기열 지연 \(wait)ms")
+                                }
+                            }
                         },
                         on_state: { ctx, st in
                             guard let ctx else { return }
                             let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
                             DispatchQueue.main.async { MainActor.assumeIsolated { me.handleState(st) } }
                         },
-                        on_clipboard: { ctx, text in
+                        on_clipboard: { ctx, text, epoch in
                             guard let ctx, let text else { return }
                             let s = String(cString: text)
                             let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
-                            DispatchQueue.main.async { MainActor.assumeIsolated { me.clipboard.setFromRemote(s) } }
+                            DispatchQueue.main.async {
+                                guard ServerController.clipboardSync, mrdp_clipboard_epoch() == epoch else { return }
+                                me.clipboard.setFromRemote(s)
+                            }
                         },
                         clipboard_sync: Self.clipboardSync,
-                        on_clipboard_image: { ctx, data, len in
+                        on_clipboard_image: { ctx, data, len, epoch in
                             guard let ctx, let data, len > 0 else { return }
                             let d = Data(bytes: data, count: len)
                             let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
-                            DispatchQueue.main.async { MainActor.assumeIsolated { me.clipboard.setImageFromRemote(dib: d) } }
+                            DispatchQueue.main.async {
+                                guard ServerController.clipboardSync, mrdp_clipboard_epoch() == epoch else { return }
+                                me.clipboard.setImageFromRemote(dib: d, epoch: epoch)
+                            }
                         }
                     )
                     return mrdp_start(&cfg)
@@ -142,9 +187,10 @@ final class ServerController {
     func stop() {
         removeObservers()
         mrdp_stop()
-        Task { await capturer.stop() }
+        capturer.stopWatching()
         cursor.stop()
         clipboard.stop()
+        Self.sequencer.reset()
         DisplayModeManager.restore()
         preventDisplaySleep(false)
         preventSystemSleep(false)
@@ -183,6 +229,7 @@ final class ServerController {
         case MRDP_UI_TOGGLE_INPUT_SOURCE:
             let before = InputSourceSwitcher.currentSourceID() ?? "?"
             let result = InputSourceSwitcher.toggle()
+            if let result { Self.sequencer.expectSource(result) }
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
             // 바로 읽으면 아직 안 바뀐 값이 나올 수 있어서 잠시 뒤 실제 상태도 남긴다.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -198,7 +245,7 @@ final class ServerController {
         }
     }
 
-    static func log(_ message: String) {
+    nonisolated static func log(_ message: String) {
         message.withCString { mrdp_log($0) }
     }
 
@@ -216,13 +263,6 @@ final class ServerController {
                 mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
             }
             capturer.showsCursor = !Self.sendCursorShape
-            Task {
-                do {
-                    try await capturer.start()
-                } catch {
-                    NSLog("M_RDP: capture start failed: \(error.localizedDescription)")
-                }
-            }
             capturer.watchOutputSize()
             if Self.sendCursorShape { cursor.start() }
             if Self.clipboardSync { clipboard.start() }
@@ -230,14 +270,14 @@ final class ServerController {
         case MRDP_STATE_LISTENING:
             if state != .stopped { state = .listening }
             capturer.stopWatching()
-            Task { await capturer.stop() }
             cursor.stop()
             clipboard.stop()
+            Self.sequencer.reset()
             DisplayModeManager.restore()
             applyPowerSettings()
         case MRDP_STATE_ERROR:
             state = .error("서버 오류 (포트 \(port)가 이미 사용 중일 수 있습니다). 로그를 확인하세요.")
-            Task { await capturer.stop() }
+            capturer.stopWatching()
             cursor.stop()
         default:
             break
@@ -279,6 +319,7 @@ final class ServerController {
         let pairs = DisplayModeManager.availableSizes().flatMap { [UInt32($0.0), UInt32($0.1)] }
         pairs.withUnsafeBufferPointer { mrdp_set_display_modes($0.baseAddress, pairs.count / 2) }
         mrdp_set_match_display_mode(Self.matchResolution)
+        mrdp_set_fill_height(Self.fillHeight)
     }
 
     func setMatchResolution(_ on: Bool) {
@@ -291,7 +332,7 @@ final class ServerController {
         mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
         mrdp_set_backing_scale(ScreenCapturer.mainDisplayScale())
         guard state == .connected else { return }
-        Task { try? await capturer.restart() }
+        capturer.restart()
     }
 
     // MARK: 잠자기 방지 (PLAN.md 7.1)

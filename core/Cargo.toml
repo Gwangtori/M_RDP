@@ -9,9 +9,11 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-ironrdp-server = { version = "0.13", features = ["helper"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ironrdp-server = { version = "0.13", features = ["helper", "nscodec"] }
 ironrdp-cliprdr = "0.7"
 ironrdp-core = "0.2"
+ironrdp-pdu = "0.9"
 ironrdp-displaycontrol = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 anyhow = "1"
@@ -20,8 +22,10 @@ bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 core-graphics = { version = "0.24", features = ["highsierra"] }
+foreign-types = "0.5"
 core-foundation = "0.10"
 md4 = "0.10"
+socket2 = "0.6"
 
 [profile.release]
 opt-level = 3
@@ -32,12 +36,21 @@ debug = false
 strip = "debuginfo"
 
 [dev-dependencies]
+ironrdp-nscodec = "0.2"
+ironrdp-graphics = "0.9"
 ironrdp = { version = "0.17", features = ["session", "connector", "graphics", "pdu"] }
 ironrdp-blocking = "0.10"
 sspi = { version = "0.21", features = ["network_client"] }
 tokio-rustls = "0.26"
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 
-# 한국어 키보드(keyboardType=8) 접속 거부 문제를 고친 ironrdp-pdu (vendor/ironrdp-pdu/src/gcc/core_data/client.rs)
+# vendor/ironrdp-pdu: 한국어 키보드(keyboardType=8) 접속 거부 수정
+# vendor/ironrdp-nscodec: 압축이 원본보다 커지면 원본으로 보냄 (해독기가 원본으로 읽음)
+# vendor/ironrdp-server: 클라이언트가 첫 화면을 버려도 화면 전체를 다시 보냄 ("M_RDP patch")
 [patch.crates-io]
 ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
+ironrdp-server = { path = "vendor/ironrdp-server" }
+ironrdp-nscodec = { path = "vendor/ironrdp-nscodec" }
+
+# M_RDP: 초기 화면 협상에도 캡처와 같은 너비 제한을 적용한다.
+ironrdp-acceptor = { path = "vendor/ironrdp-acceptor" }

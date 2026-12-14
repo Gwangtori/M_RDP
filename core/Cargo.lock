@@ -1358,8 +1358,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-acceptor"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30885a3bdbd0fcf2b9aa27ae9298d8858b9e101c4ac795d3d47ff917efaee63f"
 dependencies = [
  "ironrdp-async",
  "ironrdp-connector",
@@ -1516,6 +1514,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-nscodec"
+version = "0.2.0"
+dependencies = [
+ "ironrdp-graphics",
+]
+
+[[package]]
 name = "ironrdp-pdu"
 version = "0.9.0"
 dependencies = [
@@ -1552,8 +1557,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-server"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d3922b23ad9f262b932d42fa37df87f7e45c2d12f45433c0cc084f8762fb09a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1567,6 +1570,7 @@ dependencies = [
  "ironrdp-dvc",
  "ironrdp-echo",
  "ironrdp-graphics",
+ "ironrdp-nscodec",
  "ironrdp-pdu",
  "ironrdp-rdpsnd",
  "ironrdp-svc",
@@ -1811,13 +1815,19 @@ dependencies = [
  "bytes",
  "core-foundation",
  "core-graphics",
+ "foreign-types",
+ "futures-util",
  "ironrdp",
  "ironrdp-blocking",
  "ironrdp-cliprdr",
  "ironrdp-core",
  "ironrdp-displaycontrol",
+ "ironrdp-graphics",
+ "ironrdp-nscodec",
+ "ironrdp-pdu",
  "ironrdp-server",
  "md4",
+ "socket2",
  "sspi",
  "tokio",
  "tokio-rustls",

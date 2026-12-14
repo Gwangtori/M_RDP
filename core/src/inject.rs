@@ -9,6 +9,11 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
+use foreign_types::ForeignType;
+
+extern "C" {
+    fn CGEventSetLocation(event: core_graphics::sys::CGEventRef, point: CGPoint);
+}
 
 use crate::keymap::{flags, vk, Action};
 
@@ -16,7 +21,19 @@ use crate::keymap::{flags, vk, Action};
 const MRDP_EVENT_TAG: i64 = 0x4D52_4450; // "MRDP"
 
 fn source() -> Option<CGEventSource> {
-    CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()
+    // All Swift-dispatched input runs on the main queue. Reuse a private
+    // table so remote modifiers and mouse buttons share state with each
+    // other without borrowing the Mac hardware keyboard's state. Keep the
+    // HID posting location for IME handling.
+    thread_local! {
+        static REMOTE: std::cell::OnceCell<CGEventSource> = const { std::cell::OnceCell::new() };
+    }
+    REMOTE.with(|slot| {
+        if let Some(src) = slot.get() { return Some(src.clone()); }
+        let src = CGEventSource::new(CGEventSourceStateID::Private).ok()?;
+        let _ = slot.set(src.clone());
+        Some(src)
+    })
 }
 
 fn post(ev: &CGEvent) {
@@ -60,7 +77,7 @@ pub fn perform(actions: Vec<Action>, ui: &dyn Fn(UiRequest)) {
                 let Some(src) = source() else { continue };
                 if let Ok(ev) = CGEvent::new_keyboard_event(src, 0, down) {
                     ev.set_flags(CGEventFlags::from_bits_retain(flags));
-                    ev.set_string_from_utf16_unchecked(&[ch]);
+                    ev.set_string_from_utf16_unchecked(ch.encode_utf16(&mut [0; 2]));
                     post(&ev);
                 }
             }
@@ -99,17 +116,19 @@ impl Button {
 
 /// 마우스 상태: 위치, 눌린 버튼, 더블클릭 판정
 pub struct Mouse {
+    positioned: bool,
     x: f64,
     y: f64,
     down: [bool; 5],
     last_click: Option<(Button, Instant, f64, f64)>,
     click_count: i64,
     scroll_acc: i32,
+    modifiers: u64,
 }
 
 impl Default for Mouse {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, down: [false; 5], last_click: None, click_count: 1, scroll_acc: 0 }
+        Self { positioned: false, x: 0.0, y: 0.0, down: [false; 5], last_click: None, click_count: 1, scroll_acc: 0, modifiers: 0 }
     }
 }
 
@@ -117,10 +136,34 @@ const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_DIST: f64 = 5.0;
 
 impl Mouse {
-    pub fn move_to(&mut self, x: f64, y: f64) {
+    pub fn set_modifiers(&mut self, flags: u64) {
+        self.modifiers = flags;
+    }
+
+    fn post_pointer(&self, ev: &CGEvent) {
+        let mask = flags::COMMAND | flags::CONTROL | flags::SHIFT | flags::OPTION;
+        let flags = (ev.get_flags().bits() & !mask) | (self.modifiers & mask);
+        ev.set_flags(CGEventFlags::from_bits_retain(flags));
+        post(ev);
+    }
+
+    fn track_position(&mut self, x: f64, y: f64) {
+        self.positioned = true;
+        if let Some((button, _, start_x, start_y)) = self.last_click {
+            if self.down[button.number() as usize]
+                && ((x - start_x).abs() > DOUBLE_CLICK_DIST || (y - start_y).abs() > DOUBLE_CLICK_DIST)
+            {
+                // Returning to the drag origin must not turn the next click into a double-click.
+                self.last_click = None;
+            }
+        }
         self.x = x;
         self.y = y;
-        let dragging = self.down[0] || self.down[1];
+    }
+
+    pub fn move_to(&mut self, x: f64, y: f64) {
+        self.track_position(x, y);
+        let dragging = self.down.iter().any(|down| *down);
         let (ty, btn) = if self.down[0] {
             (CGEventType::LeftMouseDragged, CGMouseButton::Left)
         } else if self.down[1] {
@@ -133,9 +176,12 @@ impl Mouse {
         let Some(src) = source() else { return };
         if let Ok(ev) = CGEvent::new_mouse_event(src, ty, CGPoint::new(x, y), btn) {
             if dragging {
+                if let Some(button) = self.down.iter().position(|down| *down) {
+                    ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button as i64);
+                }
                 ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, self.click_count);
             }
-            post(&ev);
+            self.post_pointer(&ev);
         }
     }
 
@@ -178,7 +224,16 @@ impl Mouse {
         if let Ok(ev) = CGEvent::new_mouse_event(src, ty, CGPoint::new(self.x, self.y), cg) {
             ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, self.click_count);
             ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button.number());
-            post(&ev);
+            self.post_pointer(&ev);
+        }
+    }
+
+    // Unlike button events, Quartz creates a scroll event at the host
+    // cursor. It can differ from the queued remote position.
+    fn locate_scroll(&self, ev: &CGEvent) {
+        if self.positioned {
+            // SAFETY: ev remains alive during this synchronous Quartz call.
+            unsafe { CGEventSetLocation(ev.as_ptr(), CGPoint::new(self.x, self.y)) }
         }
     }
 
@@ -192,7 +247,8 @@ impl Mouse {
         self.scroll_acc -= lines * 40;
         let Some(src) = source() else { return };
         if let Ok(ev) = CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 1, lines, 0, 0) {
-            post(&ev);
+            self.locate_scroll(&ev);
+            self.post_pointer(&ev);
         }
     }
 
@@ -200,16 +256,66 @@ impl Mouse {
     pub fn scroll_pixels(&mut self, x: i32, y: i32) {
         let Some(src) = source() else { return };
         if let Ok(ev) = CGEvent::new_scroll_event(src, ScrollEventUnit::PIXEL, 2, y, x, 0) {
-            post(&ev);
+            self.locate_scroll(&ev);
+            self.post_pointer(&ev);
         }
     }
 
-    /// 눌린 버튼을 모두 뗀다 (연결 종료 시)
+    /// 포커스 재동기화 또는 연결 종료 시 입력 상태를 초기화한다.
     pub fn release_all(&mut self) {
+        self.modifiers = 0;
         for b in [Button::Left, Button::Right, Button::Middle, Button::Back, Button::Forward] {
             if self.down[b.number() as usize] {
                 self.button(b, false);
             }
         }
+        self.scroll_acc = 0;
+        self.positioned = false;
+        self.click_count = 1;
+        self.last_click = None;
     }
+}
+
+#[test]
+fn scroll_targets_remote_position_until_resync() {
+    let mut mouse = Mouse::default();
+    for unit in [ScrollEventUnit::PIXEL, ScrollEventUnit::LINE] {
+        let ev = CGEvent::new_scroll_event(source().unwrap(), unit, 1, 1, 0, 0).unwrap();
+        let initial = ev.location();
+        mouse.locate_scroll(&ev);
+        assert_eq!((ev.location().x, ev.location().y), (initial.x, initial.y));
+        mouse.track_position(135.0, 201.0);
+        mouse.locate_scroll(&ev);
+        assert_eq!((ev.location().x, ev.location().y), (135.0, 201.0));
+        mouse.release_all();
+    }
+}
+
+#[test]
+fn drag_breaks_click_chain_but_small_jitter_does_not() {
+    let mut mouse = Mouse::default();
+    mouse.last_click = Some((Button::Left, Instant::now(), 10.0, 10.0));
+    mouse.down[0] = true;
+    mouse.track_position(11.0, 12.0);
+    assert!(mouse.last_click.is_some());
+    mouse.track_position(10.0, 60.0);
+    mouse.track_position(10.0, 10.0);
+    assert!(mouse.last_click.is_none());
+}
+
+#[test]
+fn remote_events_use_their_own_state_table() {
+    let key = CGEvent::new_keyboard_event(source().unwrap(), vk::COMMAND, true).unwrap();
+    let motion = CGEvent::new_mouse_event(source().unwrap(), CGEventType::MouseMoved,
+        CGPoint::new(1.0, 1.0), CGMouseButton::Left).unwrap();
+    // Private (-1) requests a fresh ID. Quartz assigns the actual ID.
+    let field = EventField::EVENT_SOURCE_STATE_ID;
+    let remote = key.get_integer_value_field(field);
+    assert_ne!(remote, CGEventSourceStateID::HIDSystemState as i64);
+    assert_ne!(remote, CGEventSourceStateID::CombinedSessionState as i64);
+    assert_eq!(remote, motion.get_integer_value_field(field));
+    let other = CGEvent::new_keyboard_event(
+        CGEventSource::new(CGEventSourceStateID::Private).unwrap(), vk::COMMAND, true
+    ).unwrap();
+    assert_ne!(remote, other.get_integer_value_field(field));
 }

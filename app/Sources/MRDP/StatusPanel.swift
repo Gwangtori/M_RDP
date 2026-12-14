@@ -21,10 +21,11 @@ final class StatusModel: ObservableObject {
     @Published var rightAltIsHangul = ServerController.rightAltIsHangul
     @Published var sendCursorShape = ServerController.sendCursorShape
     @Published var clipboardSync = ServerController.clipboardSync
+    @Published var fillHeight = ServerController.fillHeight
     @Published var matchResolution = ServerController.matchResolution
     @Published var preventSleep = ServerController.preventSleep
     @Published var keepDisplayOn = ServerController.keepDisplayOn
-    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @Published var launchAtLogin = false
     @Published var loginNeedsApproval = false
     @Published var update: Updater.Status = .idle
     var updateEnabled = Updater.isConfigured
@@ -37,9 +38,11 @@ final class StatusModel: ObservableObject {
     var onEditAccount: () -> Void = {}
     var onToggleInput: () -> Void = {}
     var onOpenLog: () -> Void = {}
+    var onRefreshScreen: () -> Void = {}
     var onRestart: () -> Void = {}
     var onQuit: () -> Void = {}
     var onClipboard: (Bool) -> Void = { _ in }
+    var onFillHeight: (Bool) -> Void = { _ in }
     var onMatchResolution: (Bool) -> Void = { _ in }
     var onPreventSleep: (Bool) -> Void = { _ in }
     var onKeepDisplayOn: (Bool) -> Void = { _ in }
@@ -81,7 +84,7 @@ final class StatusModel: ObservableObject {
         case .stopped: return "서버 꺼짐"
         case .needsAccount: return "접속 계정 필요"
         case .listening: return "접속 대기 중"
-        case .connected: return "Windows에서 접속 중"
+        case .connected: return "원격 접속 중"
         case .error(let msg): return msg
         }
     }
@@ -266,7 +269,7 @@ struct StatusPanelView: View {
                           isOn: model.binding(\.matchResolution, model.onMatchResolution))
                 rowDivider
                 ToggleRow(icon: "doc.on.clipboard", tint: .teal, title: "클립보드 공유",
-                          detail: "Mac ↔ Windows 텍스트 복사·붙여넣기",
+                          detail: "Mac ↔ Windows 텍스트와 그림 공유",
                           isOn: model.binding(\.clipboardSync, model.onClipboard))
                 rowDivider
                 ToggleRow(icon: "moon.zzz", tint: .indigo, title: "잠자기 막기",
@@ -292,7 +295,7 @@ struct StatusPanelView: View {
     // 앱 아이콘 + 이름 + 상태
     private var header: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
+            Image(nsImage: AppMark.icon)
                 .resizable()
                 .frame(width: 36, height: 36)
             VStack(alignment: .leading, spacing: 2) {
@@ -408,7 +411,12 @@ struct StatusPanelView: View {
                         NSPasteboard.general.setString(fp, forType: .string)
                     }
                 }
+                Toggle("높이에 맞춰 확대 · 가장자리에서 좌우 이동",
+                       isOn: model.binding(\.fillHeight, model.onFillHeight))
                 Button("로그 보기") { model.onOpenLog() }
+                if model.state == .connected {
+                    Button("원격 화면 새로 고침") { model.onRefreshScreen() }
+                }
                 Button("서버 다시 시작") { model.onRestart() }
             } label: {
                 Image(systemName: "ellipsis.circle").font(.system(size: 14))

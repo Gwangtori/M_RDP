@@ -17,16 +17,33 @@ export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo "✗ cargo 없음: https://rustup.rs 로 Rust를 설치하세요"; exit 1; }
 
 echo "▶ RDP 서버 코어 빌드 (Rust)"
-(cd "$ROOT/core" && cargo build --release --lib)
+# Keep source paths out of panic messages and linked object metadata.
+map_flags=("--remap-path-prefix=$HOME=/build/home" "--remap-path-prefix=$ROOT=/build/M_RDP")
+if [[ -n "${CARGO_HOME:-}" ]]; then map_flags+=("--remap-path-prefix=$CARGO_HOME=/build/cargo"); fi
+if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+  prefix="$CARGO_ENCODED_RUSTFLAGS"$'\x1f'
+else
+  prefix=""
+  for flag in ${RUSTFLAGS:-}; do prefix+="$flag"$'\x1f'; done
+fi
+export CARGO_ENCODED_RUSTFLAGS="$prefix$(IFS=$'\x1f'; echo "${map_flags[*]}")"
+(cd "$ROOT/core" && cargo build --release --locked --lib)
 
 echo "▶ 메뉴바 앱 빌드 (코어 링크)"
-swift build -c release --package-path "$ROOT/app"
+swift build -c release --package-path "$ROOT/app" \
+  -Xswiftc -file-prefix-map -Xswiftc "$ROOT=/build/M_RDP" \
+  -Xswiftc -debug-prefix-map -Xswiftc "$HOME=/build/home"
 BIN="$(swift build -c release --package-path "$ROOT/app" --show-bin-path)/MRDP"
 
 echo "▶ 번들 조립: $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MRDP"
+strip -S "$APP/Contents/MacOS/MRDP"
+if LC_ALL=C grep -aFq -e "$HOME/" -e "$ROOT/" -e "/Users/" "$APP/Contents/MacOS/MRDP"; then
+  echo "개인 경로가 남아 있어 패키지를 만들 수 없습니다." >&2
+  exit 1
+fi
 
 echo "▶ 앱 아이콘 (packaging/icon/AppIcon.svg → AppIcon.icns)"
 ICONSET="$(mktemp -d)/AppIcon.iconset"
