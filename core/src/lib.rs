@@ -535,10 +535,16 @@ pub unsafe extern "C" fn mrdp_push_frame(bgra: *const u8, width: u32, height: u3
 pub extern "C" fn mrdp_set_desktop_size(width: u32, height: u32) {
     if let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) {
         if width > 0 && height > 0 {
+            let before = frames().output();
             frames().set_size_hint(ironrdp_server::DesktopSize { width, height });
             // 접속 중에 Mac 해상도가 바뀌면 마우스 좌표 배율도 바로 맞춘다.
-            if let (Some(r), Some(l)) = (running().as_ref(), frames().output()) {
-                r.session.set_pointer_map(l.map);
+            // 크기가 그대로면 건드리지 않는다: 휴대폰에서 옆으로 옮겨 본 화면 위치(pan)가
+            // 처음으로 돌아가 터치한 곳과 클릭되는 곳이 어긋난다 (화면이 깨어날 때 등 알림은 자주 온다).
+            let after = frames().output();
+            if let (Some(r), Some(l)) = (running().as_ref(), after) {
+                if before != after {
+                    r.session.set_pointer_map(l.map);
+                }
             }
         }
     }

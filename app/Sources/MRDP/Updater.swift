@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 /// GitHub 릴리스에서 새 버전을 확인하고 설치한다.
@@ -62,12 +63,15 @@ final class Updater {
             guard http.statusCode == 200 else { throw msg("GitHub 응답 \(http.statusCode)") }
             let release = try JSONDecoder().decode(Release.self, from: data)
             let latest = release.tag_name.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            // 버전은 파일 이름·암호 창 문구에 들어가므로 숫자와 점만 받는다.
+            guard Self.isPlainVersion(latest) else { throw msg("릴리스 버전 형식이 이상합니다: \(latest)") }
             guard Self.compare(latest, AppVersion.short) > 0 else {
                 status = .upToDate
                 return
             }
-            guard let asset = release.assets.first(where: { $0.name.hasPrefix("M_RDP") && $0.name.hasSuffix(".pkg") }),
-                  let url = URL(string: asset.browser_download_url), url.scheme == "https" else {
+            // 태그와 같은 버전의 설치 파일만 받는다 (잘못 올린 예전 파일로 내려가지 않게).
+            guard let asset = release.assets.first(where: { $0.name == "M_RDP-\(latest).pkg" }),
+                  let url = URL(string: asset.browser_download_url), url.scheme == "https", url.host == "github.com" else {
                 throw msg("새 버전 \(latest)에 설치 파일이 없습니다")
             }
             assetURL = url
@@ -83,14 +87,18 @@ final class Updater {
         guard case .available(let version) = status, let url = assetURL else { return }
         status = .downloading(version: version)
         do {
-            let (tmp, resp) = try await URLSession.shared.download(from: url)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw msg("내려받기 실패") }
-            let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("M_RDP", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            // 메모리로 받아 바로 해시를 낸다. 파일은 사용자 폴더에 있어서 나중에 바뀔 수 있으므로,
+            // 관리자 권한으로 설치할 때 이 해시와 다시 맞춰 본다.
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else { throw msg("내려받기 실패") }
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let dir = Self.cacheDir
+            try? FileManager.default.removeItem(at: dir) // 예전에 받은 설치 파일도 같이 지운다
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             let pkg = dir.appendingPathComponent("M_RDP-\(version).pkg")
-            try? FileManager.default.removeItem(at: pkg)
-            try FileManager.default.moveItem(at: tmp, to: pkg)
+            try data.write(to: pkg, options: .withoutOverwriting)
+            defer { try? FileManager.default.removeItem(at: dir) }
             try await Self.verify(pkg)
 
             status = .installing(version: version)
@@ -103,7 +111,7 @@ final class Updater {
                 ServerController.log("암호 없는 업데이트 실패, 설치 프로그램으로: \(error.localizedDescription)")
             }
             // 설치 스크립트가 이 앱을 끄고 새 버전을 띄운다. 암호 창에서 취소하면 그대로 남는다.
-            let ok = try await Self.runInstaller(pkg: pkg, version: version)
+            let ok = try await Self.runInstaller(pkg: pkg, version: version, sha256: digest)
             if !ok {
                 status = .available(version: version)
             }
@@ -136,6 +144,8 @@ final class Updater {
             .compactMap { $0 as? URL }
             .first { $0.lastPathComponent == "M_RDP.app" && $0.path.contains("/Payload/") }
         guard let newApp = found else { throw msg("설치 파일에 앱이 없음") }
+        let newVersion = Bundle(url: newApp)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        guard newVersion == version else { throw msg("설치 파일 버전(\(newVersion ?? "?"))이 릴리스(\(version))와 다름") }
         let sig = try await run("/usr/bin/codesign", ["--verify", "--strict", newApp.path])
         guard sig.status == 0 else { throw msg("새 앱 서명 확인 실패") }
 
@@ -186,10 +196,20 @@ final class Updater {
     }
 
     /// 관리자 암호를 물어서 설치한다. 사용자가 취소하면 false.
-    private static func runInstaller(pkg: URL, version: String) async throws -> Bool {
+    /// 설치 파일은 사용자 폴더에 있어 다른 프로그램이 바꿔 넣을 수 있으므로, root만 쓸 수 있는 곳에
+    /// 복사한 뒤 받을 때 낸 해시와 같은지 확인하고 그 복사본을 설치한다.
+    private static func runInstaller(pkg: URL, version: String, sha256: String) async throws -> Bool {
+        guard isPlainVersion(version), sha256.count == 64, sha256.allSatisfy(\.isHexDigit) else {
+            throw msg("설치 정보가 이상합니다")
+        }
         let path = pkg.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let shell = "d=$(/usr/bin/mktemp -d /private/tmp/mrdp-update.XXXXXX) || exit 1; " +
+            "/bin/cp \"$0\" \"$d/u.pkg\" && " +
+            "[ \"$(/usr/bin/shasum -a 256 \"$d/u.pkg\" | /usr/bin/cut -d \" \" -f 1)\" = \(sha256) ] " +
+            "|| { /bin/rm -rf \"$d\"; echo 'M_RDP: 설치 파일 해시가 다름'; exit 3; }; " +
+            "/usr/sbin/installer -pkg \"$d/u.pkg\" -target /; rc=$?; /bin/rm -rf \"$d\"; exit $rc"
         let script = """
-        do shell script "/usr/sbin/installer -pkg " & quoted form of "\(path)" & " -target /" \
+        do shell script "/bin/sh -c " & quoted form of "\(shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))" & " " & quoted form of "\(path)" \
         with prompt "M_RDP를 \(version) 버전으로 업데이트합니다." with administrator privileges
         """
         let out = try await run("/usr/bin/osascript", ["-e", script])
@@ -212,6 +232,17 @@ final class Updater {
             }
             do { try p.run() } catch { cont.resume(throwing: error) }
         }
+    }
+
+    static var cacheDir: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("M_RDP", isDirectory: true)
+    }
+
+    /// 숫자와 점만 (예: 0.2.97)
+    nonisolated static func isPlainVersion(_ v: String) -> Bool {
+        let parts = v.split(separator: ".", omittingEmptySubsequences: false)
+        return (1...4).contains(parts.count) && parts.allSatisfy { !$0.isEmpty && $0.count <= 6 && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
     }
 
     /// "0.2.10" 과 "0.2.9" 비교: 양수면 a가 더 새 버전

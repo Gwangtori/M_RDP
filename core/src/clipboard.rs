@@ -212,11 +212,26 @@ pub struct Backend {
     image_sink: ImageSinkRef,
     /// 마지막으로 Windows에 요청한 형식
     pending: Option<(ClipboardFormatId, u64)>,
+    /// pending을 보낸 시각. 응답이 끝내 안 오면 다음 복사가 영원히 막히므로 일정 시간 뒤 버린다.
+    pending_at: Option<std::time::Instant>,
     deferred: Option<(ClipboardFormatId, u64)>,
     alternatives: std::collections::VecDeque<ClipboardFormatId>,
 }
 
 impl_as_any!(Backend);
+
+/// 붙여넣기 요청에 이 시간 안에 응답이 없으면 버린다. 큰 그림도 보통 몇 초 안에 온다.
+const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 붙여넣기를 요청하고 보낸 시각을 남긴다. (hub 잠금을 쥔 채로 부르므로 &mut self 메서드 대신 매크로)
+macro_rules! request_paste {
+    ($self:ident, $i:expr, $format:expr, $epoch:expr) => {{
+        let format = $format;
+        $self.pending = Some((format, $epoch));
+        $self.pending_at = Some(std::time::Instant::now());
+        ClipboardHub::send($i, ClipboardMessage::SendInitiatePaste(format));
+    }};
+}
 
 // Debug 구현을 위한 얇은 감싸개
 #[derive(Clone)]
@@ -313,13 +328,19 @@ impl CliprdrBackend for Backend {
             i.local_text = None;
             i.local_dib = None;
         }
+        if self.pending.is_some() && self.pending_at.is_some_and(|t| t.elapsed() >= PENDING_TIMEOUT) {
+            // Windows가 붙여넣기 요청에 답하지 않았다 (클립보드를 가진 프로그램이 멈춤 등).
+            // 버리지 않으면 이 접속이 끝날 때까지 Windows→Mac 복사가 멈춘다.
+            info!("clipboard: Windows가 붙여넣기 요청에 답하지 않아 버림");
+            self.pending = None;
+            self.deferred = None;
+        }
         if self.pending.is_some() {
             self.deferred = want.map(|f| (f, i.epoch));
             return;
         }
         if let Some(f) = want {
-            self.pending = Some((f, i.epoch));
-            ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(f));
+            request_paste!(self, &i, f, i.epoch);
         }
     }
 
@@ -343,8 +364,7 @@ impl CliprdrBackend for Backend {
         let i = self.hub.0.lock();
         if let Some((next, generation)) = self.deferred.take() {
             if i.enabled && generation == i.epoch {
-                self.pending = Some((next, generation));
-                ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(next));
+                request_paste!(self, &i, next, generation);
             }
             return;
         }
@@ -354,8 +374,7 @@ impl CliprdrBackend for Backend {
         if response.is_error() || response.data().is_empty()
             || (format != ClipboardFormatId::CF_UNICODETEXT && !plausible_image(response.data())) {
             if let Some(next) = self.alternatives.pop_front() {
-                self.pending = Some((next, epoch));
-                ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(next));
+                request_paste!(self, &i, next, epoch);
             }
             return;
         }
@@ -406,6 +425,7 @@ impl CliprdrBackendFactory for Factory {
             sink: SinkRef(Arc::clone(&self.sink)),
             image_sink: ImageSinkRef(self.image_sink.clone()),
             pending: None,
+            pending_at: None,
             deferred: None,
             alternatives: Default::default(),
         })
@@ -647,5 +667,27 @@ mod tests {
         hub.set_local_text("new".into());
         backend.on_format_data_response(FormatDataResponse::new_data(vec![1]));
         assert_eq!(hub.lock().local_text.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn unanswered_paste_request_stops_blocking_after_timeout() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}), image_sink: None };
+        factory.set_sender(tx);
+        let mut boxed = factory.build_cliprdr_backend();
+        boxed.on_ready();
+        while rx.try_recv().is_ok() {}
+        let text = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+        boxed.on_remote_copy(&text);
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_)))));
+        // Windows가 답하지 않는 동안의 새 복사는 기다린다
+        boxed.on_remote_copy(&text);
+        assert!(rx.try_recv().is_err());
+        // 시간이 지나면 버리고 새로 요청한다
+        let backend = boxed.as_any_mut().downcast_mut::<Backend>().unwrap();
+        backend.pending_at = Some(std::time::Instant::now() - PENDING_TIMEOUT);
+        backend.on_remote_copy(&text);
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_)))));
     }
 }

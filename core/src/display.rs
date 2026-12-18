@@ -335,8 +335,14 @@ impl Drop for Updates {
 impl RdpServerDisplayUpdates for Updates {
     fn newer_snapshot(&self) -> bool {
         let s = self.store.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 높이 맞추기(휴대폰)에서는 캡처한 프레임이 보내는 크기보다 넓고 잘라서 보낸다.
+        // 그때는 캡처 크기와 비교해야 밀린 프레임을 건너뛸 수 있다.
+        let want = match self.viewport {
+            Some((l, _)) => l.capture,
+            None => self.size,
+        };
         s.frame_seq != self.frame_seq && s.frame.as_ref().is_some_and(|f|
-            f.width == self.size.width && f.height == self.size.height)
+            f.width == want.width && f.height == want.height)
     }
 
     async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
@@ -542,5 +548,27 @@ mod tests {
         assert_eq!(&cropped.data[..], &[8,9,10,11,12,13,14,15,28,29,30,31,32,33,34,35]);
         s.set_fill_height(false);
         assert_eq!(s.output().unwrap().content, (0, 248, 1080, 700));
+    }
+
+    #[test]
+    fn newer_snapshot_works_when_cropping_for_phone() {
+        use ironrdp_server::RdpServerDisplayUpdates as _;
+        let store = Arc::new(FrameStore::default());
+        store.set_size_hint(d(1800, 1169));
+        store.set_client_size(Some(d(1080, 1196)));
+        store.set_fill_height(true);
+        let l = store.output().unwrap();
+        let session = Arc::new(crate::session::Session::new(crate::session::Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: None, on_state: None,
+        }, crate::keymap::Config::default()));
+        let u = Updates {
+            store: Arc::clone(&store), session, send_cursor_shape: true, size: l.size,
+            frame_seq: 0, cursor_seq: 0, pending: VecDeque::new(), sent: 0, viewport: Some((l, 0)),
+        };
+        let (w, h) = (l.capture.width, l.capture.height);
+        let frame = Frame { width: w, height: h, stride: usize::from(w) * 4,
+            data: Bytes::from(vec![0u8; usize::from(w) * usize::from(h) * 4]) };
+        store.push_frame(frame);
+        assert!(u.newer_snapshot(), "잘라 보내는 모드에서도 새 프레임을 알아챔");
     }
 }

@@ -1839,7 +1839,9 @@ impl RdpServer {
 
         let desktop_size = self.display.lock().await.size().await;
         let max_request_size = match client_max_request {
-            Some(n) if n > 0 => n.min(self.opts.max_request_size),
+            // M_RDP patch: 아주 작은 값(예: 1)을 받으면 화면을 1픽셀 조각 수백만 개로 쪼개느라
+            // CPU·메모리를 다 쓴다. 실제 클라이언트는 수백 KB 이상을 보내므로 64 KiB 아래는 올려 쓴다.
+            Some(n) if n > 0 => n.max(MIN_CLIENT_REQUEST_SIZE).min(self.opts.max_request_size),
             _ => self.opts.max_request_size,
         };
         if self.bitmap_only { surface_flags = CmdFlags::empty(); }
@@ -2354,3 +2356,6 @@ impl NlaGate {
         Ok(NlaConnection { framed, acceptor })
     }
 }
+
+/// M_RDP patch: lower bound for the client's MultifragmentUpdate MaxRequestSize.
+const MIN_CLIENT_REQUEST_SIZE: u32 = 64 * 1024;

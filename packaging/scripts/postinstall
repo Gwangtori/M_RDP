@@ -19,9 +19,17 @@ if /usr/sbin/visudo -cf "$RULE" >/dev/null; then
 fi
 rm -f "$RULE"
 
+# 예전 업데이트에서 남은 숨김 복사본 (root 소유라 앱이 못 지운 것)
+rm -rf /Applications/.M_RDP-*.app
+
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
-  # 앱을 사용자 소유로: 다음 업데이트부터 암호 없이 바꿔 끼울 수 있다
-  chown -Rh "$CONSOLE_USER":admin "$APP" 2>/dev/null || true
+  # 관리자 계정이면 앱을 그 사용자 소유로: 다음 업데이트부터 암호 없이 바꿔 끼울 수 있다.
+  # 일반 계정에게 주면 그 계정이 다른 사용자(관리자 포함)가 실행할 앱을 바꿔치기할 수 있으므로 root 소유로 둔다.
+  if /usr/sbin/dseditgroup -o checkmember -m "$CONSOLE_USER" admin >/dev/null 2>&1; then
+    chown -Rh "$CONSOLE_USER":admin "$APP" 2>/dev/null || true
+  else
+    chown -Rh root:wheel "$APP" 2>/dev/null || true
+  fi
   USER_ID="$(id -u "$CONSOLE_USER")"
   launchctl asuser "$USER_ID" sudo -u "$CONSOLE_USER" /usr/bin/open "$APP" || true
 fi

@@ -409,9 +409,14 @@ final class ServerController {
     }
 
     private func screenChanged() {
+        // 덮개를 열어 원래 화면이 돌아오면, 미뤄 둔 해상도 되돌리기를 다시 시도한다.
+        if state != .connected && DisplayModeManager.hasPendingRestore { DisplayModeManager.restore() }
         let size = ScreenCapturer.mainDisplaySize()
         mrdp_set_desktop_size(UInt32(size.width), UInt32(size.height))
         mrdp_set_backing_scale(ScreenCapturer.mainDisplayScale())
+        // 기본 화면이 바뀌었을 수 있다 (덮개를 닫아 가상 화면으로 바뀜 등). 고를 수 있는 해상도 목록도 새로.
+        let pairs = DisplayModeManager.availableSizes().flatMap { [UInt32($0.0), UInt32($0.1)] }
+        pairs.withUnsafeBufferPointer { mrdp_set_display_modes($0.baseAddress, pairs.count / 2) }
         guard state == .connected else { return }
         capturer.restart()
     }

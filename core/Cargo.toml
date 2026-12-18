@@ -54,6 +54,8 @@ x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
 ironrdp-server = { path = "vendor/ironrdp-server" }
 ironrdp-nscodec = { path = "vendor/ironrdp-nscodec" }
+# M_RDP: 채널 조각을 이어 붙일 때 크기 상한 (상한 없으면 메모리를 끝없이 채울 수 있음)
+ironrdp-svc = { path = "vendor/ironrdp-svc" }
 
 # M_RDP: 초기 화면 협상에도 캡처와 같은 너비 제한을 적용한다.
 ironrdp-acceptor = { path = "vendor/ironrdp-acceptor" }
