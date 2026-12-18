@@ -48,6 +48,17 @@ impl UpdateFragmenter {
         FASTPATH_HEADER_SIZE + cmp::min(self.data.len(), MAX_FASTPATH_UPDATE_SIZE)
     }
 
+    // Batch complete Fast-Path PDUs in one socket write. Each PDU keeps
+    // its own header and fragmentation flags, including the last one.
+    pub(crate) fn next_write(&mut self, dst: &mut [u8]) -> Option<usize> {
+        let mut used = 0;
+        while used < 64 * 1024 && dst.len() - used >= self.size_hint() {
+            let Some(len) = self.next(&mut dst[used..]) else { break };
+            used += len;
+        }
+        (used != 0).then_some(used)
+    }
+
     pub(crate) fn next(&mut self, dst: &mut [u8]) -> Option<usize> {
         let (consumed, written) = self.encode_next(dst)?;
         self.position += consumed;
@@ -189,5 +200,24 @@ mod tests {
         assert_eq!(update.data.len(), 10);
 
         assert!(fragmenter.next(&mut buffer).is_none());
+    }
+}
+
+#[test]
+fn batched_wire_bytes_match_individual_fast_path_pdus() {
+    for len in [1, 16374, 16375, 65536, 240000] {
+        let mut individual = UpdateFragmenter::new(UpdateCode::SurfaceCommands, vec![42; len]);
+        let mut batch = UpdateFragmenter::new(UpdateCode::SurfaceCommands, vec![42; len]);
+        let mut buffer = vec![0; 65536];
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        while let Some(n) = individual.next(&mut buffer) { expected.extend_from_slice(&buffer[..n]); }
+        let mut writes = 0;
+        while let Some(n) = batch.next_write(&mut buffer) {
+            actual.extend_from_slice(&buffer[..n]);
+            writes += 1;
+        }
+        assert_eq!(actual, expected);
+        assert!(writes <= len.div_ceil(4 * MAX_FASTPATH_UPDATE_SIZE));
     }
 }

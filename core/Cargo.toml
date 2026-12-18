@@ -10,7 +10,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-ironrdp-server = { version = "0.13", features = ["helper", "nscodec"] }
+ironrdp-server = { version = "0.13", features = ["helper", "nscodec", "egfx"] }
 ironrdp-cliprdr = "0.7"
 ironrdp-core = "0.2"
 ironrdp-pdu = "0.9"
@@ -21,7 +21,7 @@ async-trait = "0.1"
 bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-core-graphics = { version = "0.24", features = ["highsierra"] }
+core-graphics = { version = "0.24", features = ["highsierra", "elcapitan"] }
 foreign-types = "0.5"
 core-foundation = "0.10"
 md4 = "0.10"
@@ -36,6 +36,9 @@ debug = false
 strip = "debuginfo"
 
 [dev-dependencies]
+ironrdp-egfx = "0.3"
+ironrdp-dvc = "0.8"
+ironrdp-svc = "0.8"
 ironrdp-nscodec = "0.2"
 ironrdp-graphics = "0.9"
 ironrdp = { version = "0.17", features = ["session", "connector", "graphics", "pdu"] }

@@ -11,7 +11,7 @@ use ironrdp_pdu::pointer::{
     CachedPointerAttribute, ColorPointerAttribute, Point16, PointerAttribute, PointerPositionAttribute,
 };
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits};
-use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
+use ironrdp_pdu::surface_commands::{FrameAction, FrameMarkerPdu, ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
 use tracing::{debug, warn};
 
 use self::bitmap::BitmapEncoder;
@@ -23,6 +23,8 @@ use crate::{ColorPointer, DisplayUpdate, Framebuffer, RGBAPointer};
 mod bitmap;
 mod fast_path;
 mod slide;
+#[cfg(feature = "egfx")]
+pub(crate) mod desktop;
 pub(crate) mod rfx;
 
 pub(crate) use fast_path::*;
@@ -109,14 +111,15 @@ pub(crate) struct UpdateEncoder {
     framebuffer: Option<Framebuffer>,
     force_bitmap: bool,
     pub(crate) scrblt: bool,
+    frame_markers: bool,
+    pub(crate) frame_id: u32,
     pub(crate) sliding: bool,
-    pub(crate) held: bool,
-    pub(crate) held_before: bool,
     bitmap_updater: Option<BitmapUpdater>,
     /// Negotiated MultifragmentUpdate reassembly buffer size. Used to split
     /// oversized bitmaps into strips that fit within the limit when sent as
     /// uncompressed surface commands.
     max_request_size: usize,
+    motion_limit: usize,
 }
 
 impl fmt::Debug for UpdateEncoder {
@@ -164,6 +167,9 @@ impl UpdateEncoder {
             BitmapUpdater::Bitmap(BitmapHandler::new())
         };
 
+        // Keep individual codec jobs small, but allow one complete moving
+        // edge in a negotiated Fast-Path update. Never enlarge startup tiles.
+        let motion_limit = usize::try_from(max_request_size.min(8 * 1024 * 1024))?;
         // M_RDP: keep NSCodec surface commands independently decodable in
         // small strips. Each plane is at most its raw size in our encoder.
         // Reserve space for the 20-byte NSC and SurfaceBits headers.
@@ -179,10 +185,11 @@ impl UpdateEncoder {
             framebuffer: None,
             force_bitmap: false,
             scrblt: false,
+            frame_markers: surface_flags.contains(CmdFlags::FRAME_MARKER),
+            frame_id: 0,
             sliding: false,
-            held: false,
-            held_before: false,
             bitmap_updater: Some(bitmap_updater),
+            motion_limit,
             max_request_size: usize::try_from(max_request_size).context("max_request_size")?,
         })
     }
@@ -193,6 +200,11 @@ impl UpdateEncoder {
             encoder: self,
             state: State::Start(update),
             edge_end: 0,
+            in_frame: false,
+            pending_copy: None,
+            prepared: None,
+            pack_surface: false,
+            first_surface: None,
             #[cfg(feature = "nscodec")]
             ahead: std::collections::VecDeque::new(),
         }
@@ -286,13 +298,18 @@ impl UpdateEncoder {
         // TODO: we may want to make it optional for servers that already provide damaged regions
         let use_diffs = !core::mem::take(&mut self.force_bitmap);
 
-        let diffs = if let Some(Framebuffer {
+        let diffs = Self::changes(use_diffs.then_some(self.framebuffer.as_ref()).flatten(), bitmap);
+        self.tile(diffs)
+    }
+
+    fn changes(fb: Option<&Framebuffer>, bitmap: &BitmapUpdate) -> Vec<Rect> {
+        if let Some(Framebuffer {
             data,
             stride,
             width,
             height,
             ..
-        }) = use_diffs.then_some(self.framebuffer.as_ref()).flatten()
+        }) = fb
         {
             find_different_rects_sub::<4>(
                 data,
@@ -313,9 +330,7 @@ impl UpdateEncoder {
                 width: bitmap.width.get().into(),
                 height: bitmap.height.get().into(),
             }]
-        };
-
-        self.tile(diffs)
+        }
     }
 
     fn tile(&self, diffs: Vec<Rect>) -> Vec<Rect> {
@@ -417,6 +432,11 @@ pub(crate) struct EncoderIter<'a> {
     encoder: &'a mut UpdateEncoder,
     state: State,
     edge_end: usize,
+    in_frame: bool,
+    pending_copy: Option<UpdateFragmenter>,
+    prepared: Option<UpdateFragmenter>,
+    pack_surface: bool,
+    first_surface: Option<UpdateFragmenter>,
     #[cfg(feature = "nscodec")]
     ahead: std::collections::VecDeque<tokio::task::JoinHandle<Result<UpdateFragmenter>>>,
 }
@@ -429,10 +449,23 @@ fn extract_tile(bitmap: &BitmapUpdate, rect: &Rect) -> Option<BitmapUpdate> {
     )
 }
 
+fn frame_marker(frame_action: FrameAction, id: u32) -> Result<UpdateFragmenter> {
+    let marker = SurfaceCommand::FrameMarker(FrameMarkerPdu { frame_action, frame_id: Some(id) });
+    Ok(UpdateFragmenter::new(UpdateCode::SurfaceCommands, encode_vec(&marker)?))
+}
+
 impl EncoderIter<'_> {
+    fn begin_frame(&mut self) -> Result<UpdateFragmenter> {
+        self.encoder.frame_id = self.encoder.frame_id.wrapping_add(1);
+        self.in_frame = true;
+        frame_marker(FrameAction::Begin, self.encoder.frame_id)
+    }
+
     /// Called only after all fragments of the last rectangle were written.
     /// Keep the unsent region at its old values for the next diff.
     pub(crate) fn commit_sent_rects(&mut self) -> bool {
+        // Never publish a partially translated frame or leave an unmatched BEGIN.
+        if self.in_frame { return false; }
         let State::BitmapDiffs { diffs, bitmap, pos } = &self.state else { return false; };
         if *pos == 0 || *pos < self.edge_end || *pos >= diffs.len() { return false; }
         let Some(fb) = self.encoder.framebuffer.as_mut() else { return false; };
@@ -444,6 +477,42 @@ impl EncoderIter<'_> {
 
     #[cfg_attr(feature = "__bench", visibility::make(pub))]
     pub(crate) async fn next(&mut self) -> Option<Result<UpdateFragmenter>> {
+        if let Some(first) = self.first_surface.take() { return Some(Ok(first)); }
+        if !self.pack_surface {
+            if let Some(copy) = self.prepared.take() { return Some(Ok(copy)); }
+            return self.next_part().await;
+        }
+
+        // Windows can present individual SurfaceCommands before END. Pack
+        // compressed commands (not raw pixels) up to the actual receiver limit.
+        // Keep at most one overflow tile. Never include END in the payload.
+        let mut data = self.prepared.take().map(|p| p.data).unwrap_or_default();
+        while matches!(&self.state, State::BitmapDiffs { diffs, pos, .. } if *pos < diffs.len()) {
+            let tile = match self.next_part().await {
+                Some(Ok(part)) => part,
+                other => return other,
+            };
+            if data.len() + tile.data.len() > self.encoder.motion_limit {
+                if data.is_empty() { return Some(Err(anyhow!("NSCodec tile exceeds negotiated buffer"))); }
+                self.prepared = Some(tile);
+                break;
+            }
+            data.extend_from_slice(&tile.data);
+        }
+        if data.is_empty() {
+            self.pack_surface = false;
+            return self.next_part().await;
+        }
+        let packet = UpdateFragmenter::new(UpdateCode::SurfaceCommands, data);
+        if let Some(copy) = self.pending_copy.take() {
+            // Finish encoding before the client starts moving the old pixels.
+            self.first_surface = Some(packet);
+            return Some(Ok(copy));
+        }
+        Some(Ok(packet))
+    }
+
+    async fn next_part(&mut self) -> Option<Result<UpdateFragmenter>> {
         loop {
             let state = core::mem::take(&mut self.state);
             let encoder = &mut self.encoder;
@@ -460,38 +529,70 @@ impl EncoderIter<'_> {
                             );
                             continue;
                         }
-                        if encoder.is_full_frame(&bitmap) {
-                            let was_sliding = std::mem::take(&mut encoder.sliding);
-                            if encoder.scrblt && !encoder.force_bitmap && encoder.is_nsc() {
-                                if let Some(fb) = encoder.framebuffer.as_mut() {
-                                    if let Some(movement) = slide::detect(fb, &bitmap, was_sliding) {
-                                        movement.apply(fb);
-                                        let residuals = slide::residuals(fb, &bitmap, movement);
-                                        // The first rect is the newly exposed edge. Send whole
-                                        // columns from the copied seam out, without advancing
-                                        // to another ScrBlt halfway through this edge.
-                                        let mut diffs = movement.columns(&residuals[0], encoder.max_request_size);
-                                        if diffs.is_empty() {
-                                            diffs = encoder.split_diff(residuals[0].clone());
-                                        }
-                                        self.edge_end = diffs.len();
-                                        diffs.extend(encoder.tile(residuals.into_iter().skip(1).collect()));
-                                        encoder.sliding = true;
-                                        self.state = State::BitmapDiffs { diffs, bitmap, pos: 0 };
-                                        return Some(Ok(UpdateFragmenter::new(UpdateCode::Orders, movement.order())));
-                                    }
+                        // The input reader and the display writer share a select! task.
+                        // Move the expensive search, framebuffer copy and pixel comparison
+                        // together. Only one worker owns the shadow; never queue old frames.
+                        let full = encoder.is_full_frame(&bitmap);
+                        let was_sliding = full && std::mem::take(&mut encoder.sliding);
+                        let diffs = if full && encoder.is_nsc() && !encoder.force_bitmap
+                            && encoder.framebuffer.is_some() {
+                            let mut fb = encoder.framebuffer.take().expect("checked above");
+                            let search = encoder.scrblt;
+                            let frame = bitmap.clone();
+                            let job = tokio::task::spawn_blocking(move || {
+                                let movement = if search { slide::detect(&fb, &frame, was_sliding) } else { None };
+                                let changes = if let Some(m) = movement {
+                                    m.apply(&mut fb);
+                                    slide::residuals(&fb, &frame, m)
+                                } else {
+                                    UpdateEncoder::changes(Some(&fb), &frame)
+                                };
+                                (fb, movement, changes)
+                            });
+                            let (fb, movement, residuals) = match job.await {
+                                Ok(result) => result,
+                                Err(e) => return Some(Err(e.into())),
+                            };
+                            encoder.framebuffer = Some(fb);
+                            if let Some(movement) = movement {
+                                // The first rect is the newly exposed edge. Send whole
+                                // columns from the copied seam out, without advancing
+                                // to another ScrBlt halfway through this edge.
+                                let mut diffs = movement.columns(&residuals[0], encoder.max_request_size);
+                                if diffs.is_empty() {
+                                    diffs = encoder.split_diff(residuals[0].clone());
                                 }
+                                self.edge_end = diffs.len();
+                                diffs.extend(encoder.tile(residuals.into_iter().skip(1).collect()));
+                                encoder.sliding = true;
+                                self.state = State::BitmapDiffs { diffs, bitmap, pos: 0 };
+                                let copy = UpdateFragmenter::new(UpdateCode::Orders, movement.order());
+                                if encoder.frame_markers {
+                                    if encoder.motion_limit > 256 * 1024 {
+                                        self.pack_surface = true;
+                                        self.pending_copy = Some(copy);
+                                    } else {
+                                        let begin = self.begin_frame();
+                                        self.prepared = Some(copy);
+                                        return Some(begin);
+                                    }
+                                    return Some(self.begin_frame());
+                                }
+                                return Some(Ok(copy));
                             }
-                            // One repeated capture during a slide should not
-                            // trigger a costly full repaint. The stream loop
-                            // keeps this snapshot and its original 90ms timer.
-                            if was_sliding && encoder.scrblt && !encoder.force_bitmap {
-                                encoder.held = true;
-                                return None;
-                            }
-                        }
-                        let diffs = encoder.bitmap_diffs(&bitmap);
+                            // A missed match can be a reversal or the final
+                            // desktop. Send its real diff without a one-frame hold.
+                            self.pack_surface = encoder.frame_markers && encoder.motion_limit > 256 * 1024
+                                && !residuals.is_empty();
+                            encoder.tile(residuals)
+                        } else {
+                            encoder.bitmap_diffs(&bitmap)
+                        };
+                        // One frame per changed NSCodec update, including small edits.
+                        // An unchanged capture must never become a synthetic frame.
+                        let group = encoder.frame_markers && encoder.is_nsc() && !diffs.is_empty();
                         self.state = State::BitmapDiffs { diffs, bitmap, pos: 0 };
+                        if group { return Some(self.begin_frame()); }
                         continue;
                     }
                     DisplayUpdate::PointerPosition(pos) => UpdateEncoder::pointer_position(pos),
@@ -512,6 +613,9 @@ impl EncoderIter<'_> {
                             encoder.bitmap_update_framebuffer(bitmap, &diffs);
                         }
                         self.state = State::Ended;
+                        if std::mem::take(&mut self.in_frame) {
+                            return Some(frame_marker(FrameAction::End, encoder.frame_id));
+                        }
                         return None;
                     };
                     // NSC rectangles are independent. Overlap compression with

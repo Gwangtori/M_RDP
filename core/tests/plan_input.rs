@@ -327,3 +327,38 @@ fn win_spaces_preserves_fresh_presses_but_not_repeat_floods() {
     m.key(0x5b,true,false);
     assert_eq!(m.flags(),0);
 }
+
+#[test]
+fn desktop_chord_precedes_word_navigation_and_survives_early_modifier_up() {
+    for terminal in [false, true] {
+        for right in [false, true] {
+            let mut m = KeyMapper::new(Config::default());
+            m.set_terminal_mode(terminal);
+            let win = if right { 0x5c } else { 0x5b };
+            for i in 0..100 {
+                let (scan, code) = if i % 2 == 0 { (0x4b, 123) } else { (0x4d, 124) };
+                m.key(win, true, true);
+                m.key(0x1d, right, true);
+                assert_eq!(m.key(scan, true, true), vec![Action::Key { code, down: true, flags: CONTROL }]);
+                assert!(m.key(scan, true, true).is_empty());
+                m.key(0x1d, right, false);
+                m.key(win, true, false);
+                assert_eq!(m.key(scan, true, false), vec![Action::Key { code, down: false, flags: CONTROL }]);
+                assert_eq!(m.flags(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn overlapping_directions_are_not_same_key_autorepeat() {
+    let mut m = KeyMapper::new(Config::default());
+    m.key(0x5b, true, true);
+    for i in 0..32 {
+        let (scan,code) = if i%2==0 { (0x4b,123) } else { (0x4d,124) };
+        assert_eq!(m.key(scan,true,true),vec![Action::Key{code,down:true,flags:CONTROL}]);
+        assert!(m.key(scan,true,true).is_empty());
+    }
+    m.release_all();
+    assert_eq!(m.flags(), 0);
+}

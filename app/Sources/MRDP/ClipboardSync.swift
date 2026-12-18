@@ -101,6 +101,12 @@ final class ClipboardSync {
         }
     }
 
+    func resetInput() {
+        remoteCopy = nil
+        waitID &+= 1
+        finishInput(false)
+    }
+
     private func finishInput(_ success: Bool) {
         let pending = waiting
         waiting.removeAll()
@@ -119,7 +125,7 @@ final class ClipboardSync {
     }
 
     // Only extend the Windows offer on a local VM bridge, never on the LAN.
-    private static func utmPeer() -> Bool {
+    static func utmPeer() -> Bool {
         let peer = mrdp_active_ipv4()
         guard peer != 0, NSWorkspace.shared.runningApplications.contains(where: {
             $0.bundleIdentifier == "com.utmapp.UTM"

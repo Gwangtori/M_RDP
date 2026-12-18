@@ -248,6 +248,16 @@ enum ServerController {
         activePID += 1
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
         precondition(order == [1, 2, 3, 6, 7], "delayed paste leaked into a different application")
+        gate.setImageFromRemote(dib: dib, epoch: epoch)
+        order.removeAll()
+        gate.deliver(paste: true) { if !$0 { order.append(8) } }
+        gate.deliver(paste: false) { if $0 { order.append(9) } }
+        precondition(order.isEmpty)
+        gate.resetInput()
+        gate.resetInput()
+        precondition(order == [8, 9], "reset must cancel paste and drain release exactly once")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        precondition(order == [8, 9])
         for stop in [false, true] {
             gate.setImageFromRemote(dib: dib, epoch: epoch)
             order.removeAll()

@@ -28,6 +28,17 @@ pub(crate) enum InputBatch {
 }
 
 impl InputBatch {
+    // Resolve after queued moves have executed. Releases must always pass.
+    pub(crate) fn press_position(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::Pointer(s, MouseEvent::LeftPressed | MouseEvent::RightPressed
+                | MouseEvent::MiddlePressed | MouseEvent::Button4Pressed | MouseEvent::Button5Pressed
+                | MouseEvent::VerticalScroll { .. } | MouseEvent::Scroll { .. }, _, _) =>
+                Some(s.lock().mouse.current_position()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn post(self) {
         match self {
             Self::Keys(keys) => inject::perform(keys, &|_| unreachable!("UI actions use on_ui")),
@@ -96,6 +107,10 @@ impl EdgePan {
 // Aggregate counts only. Do not log typed keys, text, or pointer coordinates.
 #[derive(Default, Debug)]
 struct InputCounts {
+    horizontal_down: u64,
+    horizontal_up: u64,
+    space_chords: u64,
+    repaired_edits: u64,
     ctrl_down: u64,
     ctrl_up: u64,
     ctrl_repeats: u64,
@@ -108,9 +123,94 @@ struct InputCounts {
     handled: u64,
 }
 
+// One installed server. Invalidate pending main-queue work before queuing releases.
+static INPUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn mrdp_input_epoch() -> u64 {
+    INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 const MODIFIER_IDLE: Duration = Duration::from_secs(30);
 
+// A short unused Ctrl tap is ambiguous. Only repair a complete edit pair
+// bracketed by *two* releases of the same Ctrl in an ongoing guest burst.
+#[derive(Default)]
+struct GuestBurst {
+    last_edit: Option<Instant>,
+    tap: Option<(bool, Instant, bool)>, // side, start, first release seen
+    pair: Option<(u16, bool)>, // Mac code, key-up received
+}
+
+impl GuestBurst {
+    const WINDOW: Duration = Duration::from_millis(32);
+
+    fn flush(&mut self, s: &Session, confirmed: bool) {
+        self.tap = None;
+        if let Some((code, up)) = self.pair.take() {
+            let flags = if confirmed { crate::keymap::flags::COMMAND } else { 0 };
+            s.dispatch_keys(vec![Action::Key { code, down: true, flags }]);
+            if up { s.dispatch_keys(vec![Action::Key { code, down: false, flags }]); }
+        }
+    }
+
+    fn filter(&mut self, s: &Arc<Session>, event: &KeyboardEvent, actions: &[Action], now: Instant) -> bool {
+        use KeyboardEvent::{Pressed, Released};
+        if let Some((side, start, released)) = self.tap {
+            if now.saturating_duration_since(start) <= Self::WINDOW {
+                match (event, actions, released, self.pair) {
+                    (Released { code: 0x1d, extended }, [], false, None) if *extended == side => {
+                        self.tap = Some((side, start, true));
+                        return false;
+                    }
+                    (Pressed { extended: false, .. }, [Action::Key { code, down: true, flags: 0 }], true, None)
+                        if matches!(*code, 0 | 6 | 7 | 8 | 9) => {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            self.pair = Some((*code, false));
+                            let weak = Arc::downgrade(s);
+                            rt.spawn(async move {
+                                tokio::time::sleep_until((start + Self::WINDOW).into()).await;
+                                if let Some(s) = weak.upgrade() {
+                                    let mut i = s.lock();
+                                    if i.burst.tap == Some((side, start, true)) {
+                                        i.burst.flush(&s, false);
+                                    }
+                                }
+                            });
+                            return true;
+                        }
+                    }
+                    (Released { extended: false, .. }, [Action::Key { code, down: false, flags: 0 }], true, Some((held, false)))
+                        if *code == held => {
+                        self.pair = Some((held, true));
+                        return true;
+                    }
+                    (Released { code: 0x1d, extended }, [], true, Some((_, true))) if *extended == side => {
+                        self.flush(s, true);
+                        self.last_edit = Some(now);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            self.flush(s, false);
+        }
+        if matches!(crate::guest_edit(actions), Some((_, true, _))) {
+            self.last_edit = Some(now);
+        } else if let Pressed { code: 0x1d, extended } = event {
+            if actions.is_empty() && self.last_edit.take().is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(90)) {
+                self.tap = Some((*extended, now, false));
+            }
+        } else if !matches!(event, Released { .. }) {
+            self.last_edit = None;
+        }
+        false
+    }
+}
+
 struct Input {
+    space_timer: bool,
+    burst: GuestBurst,
     generation: u64,
     counts: InputCounts,
     report_pending: bool,
@@ -180,7 +280,7 @@ impl Session {
     pub fn new(cb: Callbacks, config: Config) -> Self {
         Self {
             cb,
-            input: Mutex::new(Input { generation: 0, counts: InputCounts::default(), report_pending: false, idle_pending: false, last_event: Instant::now(), ctrl_seen: [None; 2], pan: EdgePan::default(), mapper: KeyMapper::new(config), mouse: Mouse::default(), map: Default::default() }),
+            input: Mutex::new(Input { space_timer: false, burst: GuestBurst::default(), generation: 0, counts: InputCounts::default(), report_pending: false, idle_pending: false, last_event: Instant::now(), ctrl_seen: [None; 2], pan: EdgePan::default(), mapper: KeyMapper::new(config), mouse: Mouse::default(), map: Default::default() }),
             terminal_apps: Mutex::new(DEFAULT_TERMINAL_APPS.iter().map(|s| (*s).to_owned()).collect()),
         }
     }
@@ -225,6 +325,37 @@ impl Session {
         });
     }
 
+    // The ordinary idle watcher may already be sleeping for 30 seconds.
+    // Bound a guest-only Space chord independently, including lost arrow-up.
+    fn watch_guest_space(self: &Arc<Self>) {
+        const LIMIT: Duration = Duration::from_millis(1500);
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let mut i = self.lock();
+        if i.space_timer || !i.mapper.guest_space_only() { return; }
+        i.space_timer = true;
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            let mut wait = LIMIT;
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(s) = weak.upgrade() else { return };
+                let mut i = s.lock();
+                if !i.mapper.guest_space_only() {
+                    i.space_timer = false;
+                    return;
+                }
+                wait = LIMIT.saturating_sub(i.last_event.elapsed());
+                if wait.is_zero() {
+                    i.space_timer = false;
+                    i.ctrl_seen = [None; 2];
+                    info!("releasing idle guest Space chord");
+                    s.dispatch_keys(i.mapper.release_all());
+                    return;
+                }
+            }
+        });
+    }
+
     fn schedule_counts(self: &Arc<Self>) {
         let mut i = self.lock();
         if i.report_pending { return; }
@@ -247,8 +378,7 @@ impl Session {
         // Input can arrive before the display subscribes to updates.
         // Reset at disconnect so queued and completed counts stay paired.
         info!("client connected");
-        // Mac Caps Lock은 항상 꺼진 상태에서 시작한다 (PLAN.md 4.3).
-        self.cb.ui(UI_CAPS_LOCK_OFF);
+        // Connecting alone must not change the local keyboard lock state.
         self.cb.state(STATE_CONNECTED);
     }
 
@@ -265,8 +395,10 @@ impl Session {
     }
 
     pub fn release_all(self: &Arc<Self>) {
+        INPUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let actions = {
             let mut i = self.lock();
+            i.burst = GuestBurst::default();
             i.ctrl_seen = [None; 2];
             i.mapper.release_all()
         };
@@ -301,10 +433,21 @@ impl Session {
         true
     }
 
+    pub fn set_guest_ctrl(&self, enabled: bool) {
+        let mut i = self.lock();
+        if i.mapper.guest_ctrl != enabled {
+            i.burst.flush(self, false);
+            i.burst.last_edit = None;
+            i.mapper.guest_ctrl = enabled;
+        }
+    }
+
     pub fn set_frontmost_app(&self, bundle_id: &str) {
         let is_terminal = self.terminal_apps.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|a| a == bundle_id);
         let mut i = self.lock();
         if i.mapper.terminal_mode() != is_terminal {
+            i.burst.flush(self, false);
+            i.burst.last_edit = None;
             debug!(bundle_id, is_terminal, "terminal mode changed");
         }
         i.mapper.set_terminal_mode(is_terminal);
@@ -372,6 +515,11 @@ impl RdpServerInputHandler for InputHandler {
         let actions = {
             let mut i = s.lock();
             match event {
+                KeyboardEvent::Pressed { code: 0x4b | 0x4d, extended: true } => i.counts.horizontal_down += 1,
+                KeyboardEvent::Released { code: 0x4b | 0x4d, extended: true } => i.counts.horizontal_up += 1,
+                _ => {}
+            }
+            match event {
                 KeyboardEvent::Pressed { code, extended } => i.mapper.key(code, extended, true),
                 KeyboardEvent::Released { code, extended } => i.mapper.key(code, extended, false),
                 KeyboardEvent::UnicodePressed(ch) => i.mapper.unicode(ch, true),
@@ -381,11 +529,28 @@ impl RdpServerInputHandler for InputHandler {
                 KeyboardEvent::Synchronize(_) => unreachable!("handled before locking"),
             }
         };
+        {
+            let mut i = s.lock();
+            if i.mapper.guest_ctrl && !i.mapper.terminal_mode() {
+                let complete = matches!(i.burst.pair, Some((_, true)));
+                if i.burst.filter(s, &event, &actions, now) {
+                    if complete {
+                        i.counts.repaired_edits += 1;
+                        i.counts.command_chords += 1;
+                    }
+                    return;
+                }
+            }
+        }
         if actions.iter().any(|a| matches!(a, Action::Key { down: true, flags, .. }
             if flags & crate::keymap::flags::COMMAND != 0)) {
             s.lock().counts.command_chords += 1;
         }
-        let watch = actions.iter().any(|a| matches!(a, Action::Modifier { down: true, .. }));
+        if matches!(actions.as_slice(), [Action::Key { code: 123 | 124, down: true, flags: crate::keymap::flags::CONTROL }]) {
+            s.lock().counts.space_chords += 1;
+            s.watch_guest_space();
+        }
+        let watch = matches!(event, KeyboardEvent::Pressed {code: 0x1d | 0x5b | 0x5c,..}) || actions.iter().any(|a| matches!(a, Action::Modifier { down: true, .. }));
         s.dispatch_keys(actions);
         if watch { s.watch_modifiers(); }
         s.schedule_counts();
@@ -395,6 +560,8 @@ impl RdpServerInputHandler for InputHandler {
         // Key-up may already have arrived when the main queue processes a click.
         let (stale, flags, generation) = {
             let mut i = self.0.lock();
+            i.burst.flush(&self.0, false);
+            i.burst.last_edit = None;
             i.counts.dispatched += 1;
             match event {
                 MouseEvent::Move { .. } | MouseEvent::RelMove { .. } => i.counts.pointer_moves += 1,
@@ -521,6 +688,61 @@ mod ordering {
         assert_eq!(counts(), (0, 0));
     }
 
+    #[tokio::test]
+    async fn guest_edit_repair_requires_a_complete_pair_and_matching_duplicate_release() {
+        use crate::keymap::flags::COMMAND;
+        static SENT: Mutex<Vec<(bool, u64)>> = Mutex::new(Vec::new());
+        extern "C" fn collect(ptr: *mut c_void) {
+            if let InputBatch::Keys(keys) = *unsafe { Box::from_raw(ptr.cast::<InputBatch>()) } {
+                for action in keys {
+                    if let Action::Key { down, flags, .. } = action {
+                        SENT.lock().unwrap().push((down, flags));
+                    }
+                }
+            }
+        }
+        let s = Arc::new(Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: Some(collect), on_state: None,
+        }, Config::default()));
+        let mut h = InputHandler(s.clone());
+        let press = |code| KeyboardEvent::Pressed { code, extended: false };
+        let up = |code| KeyboardEvent::Released { code, extended: false };
+        for guest in [true, false] {
+            s.set_guest_ctrl(guest);
+            for scan in [0x1e, 0x2c, 0x2d, 0x2e, 0x2f] {
+                for case in 0..6 {
+                    for e in [press(29), press(scan), up(scan), up(29)] { h.keyboard(e); }
+                    SENT.lock().unwrap().clear();
+                    for e in [press(29), up(29), press(scan), up(scan)] { h.keyboard(e); }
+                    match case {
+                        0 => h.keyboard(up(29)),
+                        1 => h.keyboard(KeyboardEvent::Released {code:29, extended:true}),
+                        2 => h.mouse(MouseEvent::LeftReleased),
+                        3 => s.release_all(),
+                        4 => tokio::time::sleep(Duration::from_millis(45)).await,
+                        _ => {
+                            if let Some((side, start, released)) = &mut s.lock().burst.tap {
+                                assert!(!*side && *released);
+                                *start -= Duration::from_millis(50);
+                            }
+                            h.keyboard(up(29));
+                        }
+                    }
+                    let mut sent = SENT.lock().unwrap();
+                    if guest && case == 3 {
+                        assert!(sent.is_empty());
+                    } else {
+                        let f = if guest && case == 0 { COMMAND } else { 0 };
+                        assert_eq!(*sent, [(true, f), (false, f)], "guest={guest} case={case}");
+                    }
+                    sent.clear();
+                    assert_eq!(s.lock().mapper.flags(), 0);
+                }
+            }
+        }
+        assert_eq!(s.lock().counts.repaired_edits, 5);
+    }
+
     #[test]
     fn lost_ctrl_release_expires_after_idle_but_not_during_active_chords() {
         let s = Session::new(Callbacks {
@@ -537,6 +759,27 @@ mod ordering {
         assert!(matches!(released.as_slice(), [Action::Modifier { down: false, flags: 0, .. }]));
         assert!(matches!(i.mapper.key(0x2c, false, true).as_slice(), [Action::Key { down: true, flags: 0, .. }]));
         assert!(i.mapper.key(0x1d, false, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn guest_space_expires_missing_modifier_and_arrow_releases() {
+        extern "C" fn discard(batch: *mut c_void) {
+            drop(unsafe { Box::from_raw(batch.cast::<InputBatch>()) });
+        }
+        let s = Arc::new(Session::new(Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: Some(discard), on_state: None,
+        }, Config::default()));
+        s.set_guest_ctrl(true);
+        let mut h = InputHandler(s.clone());
+        for (code, extended) in [(29,false),(91,true),(75,true)] {
+            h.keyboard(KeyboardEvent::Pressed {code, extended});
+        }
+        assert_eq!(s.lock().counts.space_chords, 1);
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert_eq!(s.lock().mapper.flags(), 0);
+        h.keyboard(KeyboardEvent::Pressed {code:75, extended:true});
+        assert_eq!(s.lock().counts.horizontal_down, 2);
+        assert_eq!(s.lock().counts.space_chords, 1);
     }
 
     #[tokio::test]

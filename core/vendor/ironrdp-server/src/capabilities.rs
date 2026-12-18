@@ -8,6 +8,10 @@ pub(crate) fn capabilities(opts: &RdpServerOptions, size: DesktopSize) -> Vec<ca
         capability_sets::CapabilitySet::Bitmap(bitmap_capabilities(&size)),
         capability_sets::CapabilitySet::Order(order_capabilities()),
         capability_sets::CapabilitySet::SurfaceCommands(surface_capabilities()),
+        // MS-RDPRFX: the server advertises support with a zero count.
+        capability_sets::CapabilitySet::FrameAcknowledge(capability_sets::FrameAcknowledge {
+            max_unacknowledged_frame_count: 0,
+        }),
         capability_sets::CapabilitySet::Pointer(pointer_capabilities()),
         capability_sets::CapabilitySet::Input(input_capabilities()),
         capability_sets::CapabilitySet::VirtualChannel(virtual_channel_capabilities()),

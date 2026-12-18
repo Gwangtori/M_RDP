@@ -24,7 +24,9 @@ final class StatusModel: ObservableObject {
     @Published var fillHeight = ServerController.fillHeight
     @Published var matchResolution = ServerController.matchResolution
     @Published var preventSleep = ServerController.preventSleep
+    @Published var lidSleepDisabled = false
     @Published var keepDisplayOn = ServerController.keepDisplayOn
+    @Published var allowExternal = ServerController.allowExternal
     @Published var launchAtLogin = false
     @Published var loginNeedsApproval = false
     @Published var update: Updater.Status = .idle
@@ -45,7 +47,9 @@ final class StatusModel: ObservableObject {
     var onFillHeight: (Bool) -> Void = { _ in }
     var onMatchResolution: (Bool) -> Void = { _ in }
     var onPreventSleep: (Bool) -> Void = { _ in }
+    var onLidSleep: (Bool) -> Void = { _ in }
     var onKeepDisplayOn: (Bool) -> Void = { _ in }
+    var onAllowExternal: (Bool) -> Void = { _ in }
     var onCheckUpdate: () -> Void = {}
     var onInstallUpdate: () -> Void = {}
 
@@ -276,9 +280,21 @@ struct StatusPanelView: View {
                           detail: "켜져 있는 동안 Mac이 저절로 잠들지 않습니다",
                           isOn: model.binding(\.preventSleep, model.onPreventSleep))
                 rowDivider
+                ToggleRow(icon: "laptopcomputer", tint: .purple, title: "덮어도 잠자기 안 함",
+                          detail: model.lidSleepDisabled
+                            ? "덮어도 켜져 있음. 가방에 넣으면 뜨거워질 수 있어요"
+                            : "켜고 끌 때 Mac 암호를 묻습니다",
+                          isOn: Binding(get: { model.lidSleepDisabled }, set: { model.onLidSleep($0) }))
+                rowDivider
                 ToggleRow(icon: "sun.max", tint: .orange, title: "화면 항상 켜 두기",
                           detail: "끄면 접속 중일 때만 화면이 꺼지지 않습니다",
                           isOn: model.binding(\.keepDisplayOn, model.onKeepDisplayOn))
+                rowDivider
+                ToggleRow(icon: "globe", tint: .red, title: "외부 접속 허용",
+                          detail: model.allowExternal
+                            ? "인터넷 어디서나 접속 시도 가능. 비밀번호를 길게 쓰세요"
+                            : "끄면 같은 공유기(사설망)에서만 접속됩니다",
+                          isOn: model.binding(\.allowExternal, model.onAllowExternal))
                 rowDivider
                 ToggleRow(icon: "power", tint: .gray, title: "로그인 시 자동 실행",
                           detail: model.loginNeedsApproval ? "시스템 설정 > 로그인 항목에서 M_RDP를 허용하세요" : nil,

@@ -46,6 +46,11 @@ enum InputSourceSwitcher {
         return t.id
     }
 
+    static func reselect(_ id: String) {
+        guard currentSourceID() != id, let target = enabledSources().first(where: { $0.id == id }) else { return }
+        TISSelectInputSource(target.ref)
+    }
+
     private static func stringProperty(_ src: TISInputSource, _ key: CFString) -> String? {
         guard let ptr = TISGetInputSourceProperty(src, key) else { return nil }
         return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String

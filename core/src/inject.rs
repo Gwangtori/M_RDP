@@ -1,5 +1,5 @@
-//! Mac에 키보드·마우스 입력을 넣는다 (CGEventPost, HID 레벨).
-//! HID 레벨로 넣어야 한글 입력기(IME)를 거쳐 한글 조합이 정상적으로 된다.
+//! Remote input uses a private event source at the login session boundary.
+//! Never inject into the physical HID event stream, including cleanup.
 //! "손쉬운 사용" 권한이 필요하다.
 
 use std::time::{Duration, Instant};
@@ -23,8 +23,7 @@ const MRDP_EVENT_TAG: i64 = 0x4D52_4450; // "MRDP"
 fn source() -> Option<CGEventSource> {
     // All Swift-dispatched input runs on the main queue. Reuse a private
     // table so remote modifiers and mouse buttons share state with each
-    // other without borrowing the Mac hardware keyboard's state. Keep the
-    // HID posting location for IME handling.
+    // other without borrowing the Mac hardware keyboard's state.
     thread_local! {
         static REMOTE: std::cell::OnceCell<CGEventSource> = const { std::cell::OnceCell::new() };
     }
@@ -36,9 +35,111 @@ fn source() -> Option<CGEventSource> {
     })
 }
 
+// Local UTM can observe a Command flag even on a non-modifier HID event.
+// Route only app-local editing shortcuts directly to the foreground process.
+pub(crate) fn post_guest_edit(pid: i32, code: u16, down: bool, flags: u64) {
+    let Some(src) = source() else { return };
+    if let Ok(ev) = CGEvent::new_keyboard_event(src, code, down) {
+        ev.set_flags(CGEventFlags::from_bits_retain(flags));
+        ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, MRDP_EVENT_TAG);
+        ev.post_to_pid(pid);
+    }
+}
+
+const REMOTE_TAP: CGEventTapLocation = CGEventTapLocation::Session;
+
 fn post(ev: &CGEvent) {
     ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, MRDP_EVENT_TAG);
-    ev.post(CGEventTapLocation::HID);
+    ev.post(REMOTE_TAP);
+}
+
+// Track only modifier downs actually sent by this process. The mapper also
+// sees events that are cancelled in the Swift queue or filtered for UTM.
+#[derive(Default)]
+struct PostedModifiers(Vec<u16>);
+
+impl PostedModifiers {
+    fn update(&mut self, code: u16, down: bool) -> bool {
+        match (self.0.iter().position(|&held| held == code), down) {
+            (None, true) => self.0.push(code),
+            (Some(i), false) => { self.0.remove(i); }
+            _ => return false,
+        }
+        true
+    }
+
+    fn flags(&self) -> u64 {
+        self.0.iter().fold(0, |mask, &code| mask | crate::keymap::modifier_flag(code))
+    }
+}
+
+thread_local! {
+    static POSTED: std::cell::RefCell<PostedModifiers> = std::cell::RefCell::default();
+}
+
+fn modifier(code: u16, down: bool) {
+    let Some(src) = source() else { return };
+    let Ok(ev) = CGEvent::new_keyboard_event(src, code, down) else { return };
+    POSTED.with(|held| {
+        let mut held = held.borrow_mut();
+        if !held.update(code, down) { return; }
+        ev.set_type(CGEventType::FlagsChanged);
+        ev.set_flags(CGEventFlags::from_bits_retain(held.flags()));
+        post(&ev);
+    });
+}
+
+/// Called synchronously on the same main thread as injection, even on quit.
+/// Never look at local key state to decide which keys to release.
+#[no_mangle]
+pub extern "C" fn mrdp_release_remote_modifiers() {
+    let pending = POSTED.with(|held| held.borrow().0.clone());
+    for code in pending.into_iter().rev() { modifier(code, false); }
+}
+
+#[test]
+fn only_remote_downs_can_release_and_both_sides_are_independent() {
+    assert!(matches!(REMOTE_TAP, CGEventTapLocation::Session));
+    let mut held = PostedModifiers::default();
+    for code in [vk::COMMAND, vk::SHIFT, vk::CONTROL, vk::OPTION] {
+        assert!(!held.update(code, false));
+    }
+    for _ in 0..500 {
+        for code in [vk::COMMAND, vk::RIGHT_COMMAND, vk::SHIFT] {
+            assert!(held.update(code, true));
+            assert!(!held.update(code, true));
+        }
+        assert!(held.update(vk::COMMAND, false));
+        assert_eq!(held.flags(), flags::COMMAND | flags::SHIFT);
+        assert!(held.update(vk::RIGHT_COMMAND, false));
+        assert_eq!(held.flags(), flags::SHIFT);
+        assert!(held.update(vk::SHIFT, false));
+        assert_eq!(held.flags(), 0);
+    }
+}
+
+// Quartz can keep the last arrow-up flags in combinedSessionState.
+// A virtual Space chord has no later Control-up to clear that bit.
+// Preserve Control only if this injector actually posted its modifier down.
+fn key_flags(code: u16, down: bool, mask: u64) -> u64 {
+    let mask = if !down && matches!(code, vk::LEFT | vk::RIGHT) && mask == flags::CONTROL {
+        POSTED.with(|held| held.borrow().flags() & flags::CONTROL)
+    } else {
+        mask
+    };
+    mask | extra_flags(code)
+}
+
+#[test]
+fn virtual_space_releases_control_without_touching_real_modifier_owners() {
+    for code in [vk::LEFT, vk::RIGHT] {
+        assert_eq!(key_flags(code, true, flags::CONTROL), flags::CONTROL | extra_flags(code));
+        assert_eq!(key_flags(code, false, flags::CONTROL), extra_flags(code));
+        POSTED.with(|held| held.borrow_mut().update(vk::RIGHT_CONTROL, true));
+        assert_eq!(key_flags(code, false, flags::CONTROL), flags::CONTROL | extra_flags(code));
+        POSTED.with(|held| held.borrow_mut().update(vk::RIGHT_CONTROL, false));
+        assert_eq!(key_flags(code, false, flags::OPTION), flags::OPTION | extra_flags(code));
+    }
 }
 
 /// 실제 Mac 키보드가 붙이는 보조 플래그 (화살표는 숫자패드+fn, 기능키 등은 fn)
@@ -61,18 +162,11 @@ pub fn perform(actions: Vec<Action>, ui: &dyn Fn(UiRequest)) {
             Action::Key { code, down, flags } => {
                 let Some(src) = source() else { continue };
                 if let Ok(ev) = CGEvent::new_keyboard_event(src, code, down) {
-                    ev.set_flags(CGEventFlags::from_bits_retain(flags | extra_flags(code)));
+                    ev.set_flags(CGEventFlags::from_bits_retain(key_flags(code, down, flags)));
                     post(&ev);
                 }
             }
-            Action::Modifier { code, down, flags } => {
-                let Some(src) = source() else { continue };
-                if let Ok(ev) = CGEvent::new_keyboard_event(src, code, down) {
-                    ev.set_type(CGEventType::FlagsChanged);
-                    ev.set_flags(CGEventFlags::from_bits_retain(flags));
-                    post(&ev);
-                }
-            }
+            Action::Modifier { code, down, .. } => modifier(code, down),
             Action::Unicode { ch, down, flags } => {
                 let Some(src) = source() else { continue };
                 if let Ok(ev) = CGEvent::new_keyboard_event(src, 0, down) {

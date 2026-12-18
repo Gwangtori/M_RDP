@@ -32,7 +32,8 @@ for (width, height, w, h) in [(1364,768,1176,768), (1080,1196,1080,700), (1732,1
 // Actual Mac backing size at 1800×1169 points. Include thin vertical stems
 // and neutral fields, with non-integral ratios and padding on both axes.
 let native = (3600, 2338)
-for (width, height, w, h) in [(1080,1196,1080,700), (1732,1074,1648,1074),
+for (width, height, w, h) in [(1080,1196,1080,700), (1280,800,1224,800),
+                               (1732,1074,1648,1074),
                                (1920,1080,1656,1080), (2560,1440,2216,1440),
                                (3440,1440,2216,1440), (3840,2160,3320,2160)] {
     let x = (width-w)/2, y = (height-h)/2

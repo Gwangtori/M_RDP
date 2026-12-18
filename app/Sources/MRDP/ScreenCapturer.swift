@@ -139,8 +139,10 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = CGColorSpace.sRGB
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        cfg.queueDepth = 5
+        // The core retains only the newest complete frame. Keep the capture
+        // queue short so a slow writer does not replay an old transition.
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        cfg.queueDepth = 3
         cfg.showsCursor = showsCursor
         cfg.capturesAudio = false
 

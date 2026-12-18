@@ -64,6 +64,9 @@ struct Inner {
     enabled: bool,
     epoch: u64,
     offered: Option<u64>,
+    offer_id: u64,
+    runtime: Option<tokio::runtime::Handle>,
+    hub: std::sync::Weak<ClipboardHub>,
     retries: u8,
     local_owner: bool,
     session: Arc<()>,
@@ -74,6 +77,7 @@ impl ClipboardHub {
     pub fn new(enabled: bool) -> Arc<Self> {
         let hub = Arc::new(Self::default());
         hub.lock().enabled = enabled;
+        hub.lock().hub = Arc::downgrade(&hub);
         hub
     }
 
@@ -149,7 +153,32 @@ impl Inner {
     fn offer(&mut self) {
         if self.offered.is_none() && self.ready && self.sender.is_some() {
             self.offered = Some(self.epoch);
-            ClipboardHub::send(self, ClipboardMessage::SendInitiateCopy(self.formats()));
+            self.offer_id = self.offer_id.wrapping_add(1);
+            let id = self.offer_id;
+            let formats = self.formats();
+            info!(id, count = formats.len(), "clipboard format list sent");
+            ClipboardHub::send(self, ClipboardMessage::SendInitiateCopy(formats));
+            // Mac copies arrive on AppKit's queue, outside the Tokio runtime.
+            // A lost response must not block all subsequent copies forever.
+            if let Some(rt) = &self.runtime {
+                let weak = self.hub.clone();
+                rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if let Some(hub) = weak.upgrade() {
+                        hub.lock().expire_offer(id);
+                    }
+                });
+            }
+        }
+    }
+
+    fn expire_offer(&mut self, id: u64) {
+        if id != self.offer_id { return; }
+        let Some(old) = self.offered.take() else { return };
+        info!(id, "clipboard format list response timed out");
+        // Never reassert old data over the Windows clipboard.
+        if self.local_owner && self.enabled && self.epoch != old {
+            self.offer();
         }
     }
 
@@ -219,6 +248,7 @@ impl CliprdrBackend for Backend {
     fn on_ready(&mut self) {
         let mut i = self.hub.0.lock();
         i.ready = true;
+        i.runtime = tokio::runtime::Handle::try_current().ok();
         info!("clipboard ready");
         if !i.formats().is_empty() { i.offer(); }
     }
@@ -230,6 +260,7 @@ impl CliprdrBackend for Backend {
     fn on_format_list_response(&mut self, ok: bool) {
         let mut i = self.hub.0.lock();
         let Some(epoch) = i.offered.take() else { return };
+        info!(id = i.offer_id, ok, "clipboard format list response");
         if !i.local_owner || !i.enabled { return; }
         if epoch != i.epoch {
             i.offer();
@@ -273,6 +304,10 @@ impl CliprdrBackend for Backend {
         // A pending Windows request can predate the current Mac copy. Its
         // presence alone must not let an empty format list revoke that copy.
         if !i.local_owner || !available_formats.is_empty() {
+            // Windows took ownership while a previous list was in flight.
+            // Discard the barrier and any unsent local format/data events.
+            i.offered = None;
+            i.sharing = Arc::new(());
             i.epoch = i.epoch.wrapping_add(1);
             i.local_owner = false;
             i.local_text = None;
@@ -351,6 +386,7 @@ impl Drop for Backend {
     fn drop(&mut self) {
         let mut i = self.hub.0.lock();
         i.ready = false;
+        i.runtime = None;
         i.session = Arc::new(());
         i.invalidate();
     }
@@ -452,6 +488,48 @@ mod tests {
             assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(_)))));
             backend.on_format_list_response(true);
         }
+    }
+
+    #[test]
+    fn windows_copy_supersedes_unanswered_clear() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}), image_sink: Some(Arc::new(|_, _| {})) };
+        factory.set_sender(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        hub.set_local(None, None);
+        let Ok(ServerEvent::ScopedClipboard(scope, ClipboardMessage::SendInitiateCopy(f))) = rx.try_recv() else { panic!() };
+        assert!(f.is_empty());
+        backend.on_remote_copy(&[ClipboardFormat::new(CF_DIB)]);
+        assert!(scope.upgrade().is_none());
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_)))));
+        hub.set_local(None, Some(vec![1,2,3]));
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(f))) if f[0].id() == CF_DIB));
+    }
+
+    #[tokio::test]
+    async fn missing_ack_unblocks_only_latest_copy() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}), image_sink: None };
+        factory.set_sender(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        hub.set_local_text("first".into());
+        rx.try_recv().unwrap();
+        let first = hub.lock().offer_id;
+        hub.set_local_text("second".into());
+        hub.set_local(None, Some(vec![4,5,6]));
+        assert!(rx.try_recv().is_err());
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap();
+        assert!(matches!(msg, Some(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(f))) if f[0].id() == CF_DIB));
+        hub.lock().expire_offer(first);
+        assert!(hub.lock().offered.is_some());
+        let last = hub.lock().offer_id;
+        hub.lock().expire_offer(last);
+        assert!(rx.try_recv().is_err());
+        assert!(hub.lock().offered.is_none());
     }
 
     #[tokio::test]

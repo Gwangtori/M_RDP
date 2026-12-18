@@ -94,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.sendCursorShape = ServerController.sendCursorShape
         model.launchAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
         model.loginNeedsApproval = LoginItem.needsApproval
+        model.lidSleepDisabled = LidSleep.isDisabled
         if panel.isShown { DispatchQueue.main.async { [weak self] in self?.panel.fitSize() } }
     }
 
@@ -125,9 +126,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ServerController.preventSleep = on
             self?.server.applyPowerSettings()
         }
+        model.onLidSleep = { [weak self] on in
+            Task { @MainActor in
+                let result = await LidSleep.set(on)
+                if case .failed(let why) = result { ServerController.log("덮어도 잠자기 안 함 설정 실패: \(why)") }
+                // 취소·실패하면 토글을 실제 상태로 되돌린다.
+                self?.model.lidSleepDisabled = LidSleep.isDisabled
+                ServerController.log("덮어도 잠자기 안 함: \(LidSleep.isDisabled)")
+            }
+        }
         model.onKeepDisplayOn = { [weak self] on in
             ServerController.keepDisplayOn = on
             self?.server.applyPowerSettings()
+        }
+        model.onAllowExternal = { on in
+            ServerController.allowExternal = on
         }
         model.onCheckUpdate = { [weak self] in
             guard let self else { return }

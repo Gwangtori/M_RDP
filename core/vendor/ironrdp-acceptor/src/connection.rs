@@ -457,7 +457,7 @@ impl Sequence for Acceptor {
                     ));
                 };
                 let connection_confirm = nego::ConnectionConfirm::Response {
-                    flags: nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED,
+                    flags: nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED | nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED,
                     protocol,
                 };
 

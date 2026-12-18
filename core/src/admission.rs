@@ -7,8 +7,17 @@ use tracing::{info, warn};
 
 // The app serves one authenticated desktop at a time. Never identify a
 // pending handshake as the current clipboard recipient.
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 static ACTIVE_IPV4: AtomicU32 = AtomicU32::new(0);
+
+/// 외부(공인 IP) 주소에서 오는 접속도 받을지. 기본은 꺼짐: 사설망에서만 받는다.
+static ALLOW_EXTERNAL: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn mrdp_set_allow_external(on: bool) {
+    ALLOW_EXTERNAL.store(on, Ordering::Release);
+    info!(on, "외부 접속 허용 설정");
+}
 
 #[no_mangle]
 pub extern "C" fn mrdp_active_ipv4() -> u32 {
@@ -26,9 +35,14 @@ const WINDOW: Duration = Duration::from_secs(60);
 const BLOCK: Duration = Duration::from_secs(300);
 const MAX_PENDING: usize = 16;
 
-// M_RDP is intended for private networks. This is a source-address
-// restriction, not a substitute for the host firewall or NLA.
-fn allowed(ip: IpAddr) -> bool {
+// By default M_RDP only serves private networks. This is a source-address
+// restriction, not a substitute for the host firewall or NLA. The user can
+// opt in to public sources (port forwarding) with "외부 접속 허용".
+fn allowed(ip: IpAddr, allow_external: bool) -> bool {
+    allow_external || is_local(ip)
+}
+
+fn is_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
@@ -69,6 +83,7 @@ pub async fn run(server: &mut RdpServer, listener: TcpListener, stop: Arc<Notify
     let mut peers = HashMap::<IpAddr, Attempts>::new();
     let mut candidates = FuturesUnordered::new();
     let mut current: Option<(NlaConnection, u32)> = None;
+    let mut last_reject_log: Option<Instant> = None;
     loop {
         // Drop the old clipboard backend before the next connection can start.
         server.clear_session_channels();
@@ -93,7 +108,15 @@ pub async fn run(server: &mut RdpServer, listener: TcpListener, stop: Arc<Notify
                 }
                 result = listener.accept() => {
                     let (stream, peer) = result?;
-                    if !allowed(peer.ip()) { continue; }
+                    if !allowed(peer.ip(), ALLOW_EXTERNAL.load(Ordering::Acquire)) {
+                        // 조용히 버리면 포트포워딩이 왜 안 되는지 알 수 없다. 로그는 10초에 한 번만.
+                        let now = Instant::now();
+                        if last_reject_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10)) {
+                            last_reject_log = Some(now);
+                            warn!(%peer, "외부 주소 접속을 막음 (설정에서 '외부 접속 허용'을 켜야 받음)");
+                        }
+                        continue;
+                    }
                     let now = Instant::now();
                     peers.retain(|_, a| {
                         a.expire(now);
@@ -147,10 +170,11 @@ mod tests {
     #[test]
     fn local_sources_only() {
         for ip in ["127.0.0.1", "192.168.1.123", "172.16.0.2", "10.1.0.2", "169.254.1.2", "::1"] {
-            assert!(allowed(ip.parse().unwrap()));
+            assert!(allowed(ip.parse().unwrap(), false));
         }
         for ip in ["203.0.113.1", "172.32.0.2", "2001:db8::1"] {
-            assert!(!allowed(ip.parse().unwrap()));
+            assert!(!allowed(ip.parse().unwrap(), false));
+            assert!(allowed(ip.parse().unwrap(), true), "외부 허용을 켜면 받음");
         }
     }
 

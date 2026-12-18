@@ -4,6 +4,21 @@
 APP="/Applications/M_RDP.app"
 CONSOLE_USER="$(stat -f %Su /dev/console)"
 
+# "덮어도 잠자기 안 함"을 켜고 끌 때 암호를 묻지 않도록, 이 두 명령만 암호 없이 허용한다.
+# (다른 sudo 명령은 그대로 암호를 묻는다. 문법 검사를 통과할 때만 설치)
+RULE="$(mktemp)"
+printf '%s\n' \
+  '# M_RDP: lid sleep toggle without password (only these two exact commands)' \
+  '%admin ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1' > "$RULE"
+# root로 검사하면 파일 권한도 보므로(0440 아니면 실패) 먼저 맞춘다.
+chmod 0440 "$RULE"
+if /usr/sbin/visudo -cf "$RULE" >/dev/null; then
+  install -m 0440 -o root -g wheel "$RULE" /etc/sudoers.d/mrdp
+  # 전체 설정이 깨지면 바로 되돌린다
+  /usr/sbin/visudo -c >/dev/null || rm -f /etc/sudoers.d/mrdp
+fi
+rm -f "$RULE"
+
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
   # 앱을 사용자 소유로: 다음 업데이트부터 암호 없이 바꿔 끼울 수 있다
   chown -Rh "$CONSOLE_USER":admin "$APP" 2>/dev/null || true

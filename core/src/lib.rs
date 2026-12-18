@@ -121,12 +121,77 @@ pub unsafe extern "C" fn mrdp_discard_keys(batch: *mut c_void) {
     if !batch.is_null() { drop(unsafe { Box::from_raw(batch.cast::<session::InputBatch>()) }); }
 }
 
+fn guest_edit(keys: &[keymap::Action]) -> Option<(u16, bool, u64)> {
+    use keymap::{Action, flags, vk};
+    match keys {
+        [Action::Key { code: code @ (0x00 | vk::ANSI_Z | vk::ANSI_X | vk::ANSI_C | vk::ANSI_V), down, flags: f }]
+            if *f == flags::COMMAND || *f == flags::COMMAND | flags::SHIFT => Some((*code, *down, *f)),
+        _ => None,
+    }
+}
+
+#[test]
+fn guest_allows_only_system_space_chords_with_utm_in_front() {
+    use keymap::{flags::*, vk::{LEFT,RIGHT,UP}};
+    for (code, flags, target) in [(LEFT,CONTROL,0),(RIGHT,CONTROL,0),
+        (LEFT,OPTION,1),(RIGHT,0,1),(LEFT,COMMAND,1),(UP,CONTROL,1)] {
+        let batch = session::InputBatch::Keys(vec![keymap::Action::Key{code,down:true,flags}]);
+        let (mut x,mut y) = (0.,0.);
+        assert_eq!(unsafe { mrdp_guest_target(std::ptr::from_ref(&batch).cast(),&mut x,&mut y) },target);
+    }
+}
+
+#[test]
+fn only_app_edit_events_bypass_the_guest_keyboard() {
+    use keymap::{Action, flags, vk};
+    for down in [true, false] {
+        for code in [0x00, vk::ANSI_Z, vk::ANSI_C, vk::ANSI_X, vk::ANSI_V] {
+            for flags in [flags::COMMAND,flags::COMMAND | flags::SHIFT] {
+                assert_eq!(guest_edit(&[Action::Key {code,down,flags}]),Some((code,down,flags)));
+            }
+            assert_eq!(guest_edit(&[Action::Key {code,down,flags:flags::CONTROL}]),None);
+        }
+        for code in [vk::TAB,vk::ANSI_3,vk::LEFT,vk::RIGHT] {
+            assert_eq!(guest_edit(&[Action::Key {code,down,flags:flags::COMMAND}]),None);
+        }
+    }
+}
+
+/// # Safety
+/// Borrow a live batch and two writable coordinates on the input queue.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_guest_target(batch: *const c_void, x: *mut f64, y: *mut f64) -> i32 {
+    let Some(b) = (unsafe { batch.cast::<session::InputBatch>().as_ref() }) else { return 0 };
+    if let session::InputBatch::Keys(keys) = b {
+        if guest_edit(keys).is_some() { return 3; }
+        // The system consumes a Spaces chord even when UTM is frontmost.
+        // Do not forward standalone modifier downs or ordinary keys to UTM.
+        return match unsafe { mrdp_input_kind(batch) } {
+            1 | 3 => 0,
+            _ => 1,
+        };
+    }
+    if let Some((px, py)) = b.press_position() {
+        unsafe { *x = px; *y = py; }
+        return 2;
+    }
+    0
+}
+
 /// # Safety
 /// Call exactly once on the main queue for each non-discarded opaque batch from on_keys.
 #[no_mangle]
-pub unsafe extern "C" fn mrdp_post_keys(batch: *mut c_void) {
+pub unsafe extern "C" fn mrdp_post_keys(batch: *mut c_void, guest_pid: i32) {
     if batch.is_null() { return; }
     let batch = unsafe { Box::from_raw(batch.cast::<session::InputBatch>()) };
+    if guest_pid > 0 {
+        if let session::InputBatch::Keys(keys) = batch.as_ref() {
+            if let Some((code, down, flags)) = guest_edit(keys) {
+                inject::post_guest_edit(guest_pid, code, down, flags);
+                return;
+            }
+        }
+    }
     batch.post();
 }
 
@@ -535,6 +600,11 @@ pub unsafe extern "C" fn mrdp_push_cursor(bgra: *const u8, width: u32, height: u
         hot_y: u16::try_from(hot_y).unwrap_or(0).min(h - 1),
         bgra,
     });
+}
+
+#[no_mangle]
+pub extern "C" fn mrdp_set_guest_ctrl(enabled: bool) {
+    if let Some(r) = running().as_ref() { r.session.set_guest_ctrl(enabled); }
 }
 
 /// 맨 앞 앱의 번들 ID (터미널 모드 판단용)

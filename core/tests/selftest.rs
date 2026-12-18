@@ -536,7 +536,13 @@ fn check_nsc_size(recovery: bool, width: u16, height: u16, request: (u16, u16), 
             data[off..off + 4].copy_from_slice(&[b, g, r, 255]);
         }
     }
-    let events = start_with_frame(port, rec, Frame { width, height, stride, data: data.into() }, false);
+    let wire_store = Arc::new(FrameStore::default());
+    let events = start_with_store(port, rec, Frame { width, height, stride, data: data.into() },
+        false, DesktopSize { width, height }, wire_store.clone());
+    let mut first_ready = false;
+    let mut second = false;
+    let mut marked = None;
+    let mut tiles = 0;
     const NSC_ID: u8 = 1;
     let mut codecs = BitmapCodecs(vec![Codec {
         id: NSC_ID,
@@ -556,6 +562,9 @@ fn check_nsc_size(recovery: bool, width: u16, height: u16, request: (u16, u16), 
     let (res, mut framed) = connect_config(port, config).expect("NLA 접속 실패");
     assert_eq!((res.desktop_size.width, res.desktop_size.height), (width, height));
     let mut image = vec![[0u8; 3]; w * h];
+    let mut marker_client = dual.then(|| (stage(&res), DecodedImage::new(
+        ironrdp::graphics::image_processing::PixelFormat::RgbA32, width, height,
+    )));
     let mut nsc_bytes = 0usize;
     let mut other_codecs = vec![];
     let mut partial: Vec<u8> = vec![];
@@ -592,6 +601,63 @@ fn check_nsc_size(recovery: bool, width: u16, height: u16, request: (u16, u16), 
                 continue;
             };
             for cmd in cmds {
+                use ironrdp::pdu::surface_commands::FrameAction;
+                // Exercise the client ACK encoder on the actual fast-path marker PDUs.
+                if let (Some((client, screen)), SurfaceCommand::FrameMarker(m)) = (&mut marker_client, &cmd) {
+                    let mut replies = 0;
+                    for out in client.process(screen, action, &payload).unwrap() {
+                        if let ActiveStageOutput::ResponseFrame(reply) = out {
+                            if !reply.is_empty() {
+                                assert_eq!(reply.get(reply.len()-4..), Some(&m.frame_id.unwrap().to_le_bytes()[..]));
+                                framed.write_all(&reply).unwrap();
+                                replies += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(replies, usize::from(m.frame_action == FrameAction::End));
+                }
+                if dual && !second {
+                    if let SurfaceCommand::FrameMarker(m) = &cmd {
+                        assert_eq!(m.frame_id, Some(1));
+                        if m.frame_action == FrameAction::Begin {
+                            assert!(marked.replace(1).is_none());
+                        } else {
+                            assert!(first_ready && marked.take() == Some(1));
+                            second = true;
+                            wire_store.push_frame(Frame { width, height, stride, data: vec![64; stride*h].into() });
+                        }
+                        continue;
+                    }
+                    assert_eq!(marked, Some(1));
+                }
+                if second {
+                    match cmd {
+                        SurfaceCommand::FrameMarker(m) if m.frame_action == FrameAction::Begin => {
+                            assert!(marked.is_none());
+                            assert_eq!(m.frame_id, Some(2));
+                            marked = m.frame_id;
+                        }
+                        SurfaceCommand::FrameMarker(m) => {
+                            assert!(marked.is_some() && m.frame_id == marked);
+                            assert!(tiles > 1 && image.iter().all(|p| *p == [64;3]));
+                            eprintln!("QHD 125%: {tiles} NSCodec updates in one frame {:?}", marked);
+                            complete = true;
+                        }
+                        SurfaceCommand::SetSurfaceBits(bits) => {
+                            assert!(marked.is_some(), "surface update before BEGIN");
+                            let e = &bits.extended_bitmap_data;
+                            let (bw,bh) = (usize::from(e.width),usize::from(e.height));
+                            let px = nsc::decode(e.data,bw,bh);
+                            for y in 0..bh {
+                                let i = (usize::from(bits.destination.top)+y)*w + usize::from(bits.destination.left);
+                                image[i..i+bw].copy_from_slice(&px[y*bw..(y+1)*bw]);
+                            }
+                            tiles += 1;
+                        }
+                        _ => panic!("unexpected command"),
+                    }
+                    continue;
+                }
                 let (SurfaceCommand::SetSurfaceBits(bits) | SurfaceCommand::StreamSurfaceBits(bits)) = cmd else { continue };
                 let e = &bits.extended_bitmap_data;
                 if e.codec_id != NSC_ID {
@@ -617,6 +683,12 @@ fn check_nsc_size(recovery: bool, width: u16, height: u16, request: (u16, u16), 
                         let want = expected(i % w, i / w);
                         (0..3).all(|c| p[c].abs_diff(want[c]) <= if recovery { 0 } else { 2 })
                     });
+                    if dual && complete {
+                        // Transition to a completely different desktop. Wait for
+                        // the matching END before considering it presentable.
+                        first_ready = true;
+                        complete = false;
+                    }
                     if recovery && complete && !manual_requested {
                         assert_eq!(passes, 4, "초기 전송과 두 번의 재전송 이후 띠 복구가 필요함");
                         image.fill([0; 3]);
@@ -973,6 +1045,23 @@ impl RdpServerInputHandler for VmProbe {
     }
 }
 
+// A resize can require an initial paint during the 10 s stationary interval.
+fn probe_rows(tick: usize, height: usize) -> std::ops::Range<usize> {
+    let y = tick.min(399) * height.saturating_sub(8) / 399;
+    y..(y + 8).min(height)
+}
+
+#[test]
+fn fps_probe_resize_during_idle() {
+    for height in [1, 8, 1074, 1440, 2160] {
+        for tick in 0..600 {
+            let rows = probe_rows(tick, height);
+            assert!(rows.start < rows.end && rows.end <= height);
+            if tick >= 400 { assert_eq!(rows, probe_rows(399, height)); }
+        }
+    }
+}
+
 #[test]
 #[ignore = "manual mstsc test on a private VM interface"]
 fn pc_vm_fixture() {
@@ -987,12 +1076,30 @@ fn pc_vm_fixture() {
         let id = mrdp_core::tls::load_or_create_identity(&dir).unwrap();
         let store = pc_store();
         let feeder = store.clone();
+        let fps_probe = std::env::var_os("MRDP_VM_FPS").is_some();
         let (feedback, mut signals) = tokio::sync::watch::channel(0u64);
         tokio::spawn(async move {
             let mut last = None;
             let mut tick = 0;
+            let mut cadence = tokio::time::interval(Duration::from_millis(50));
+            cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let l = feeder.output().unwrap();
+                // 20 s at 20 Hz followed by 10 s still. Compare mstsc with server logs.
+                if fps_probe {
+                    cadence.tick().await;
+                    tick = (tick + 1) % 600;
+                    if tick < 400 || last != Some(l) {
+                        let mut frame = pc_pattern(l);
+                        let rows = probe_rows(tick, usize::from(frame.height));
+                        let mut pixels = frame.data.to_vec();
+                        pixels[rows.start * frame.stride..rows.end * frame.stride].fill(255);
+                        frame.data = pixels.into();
+                        feeder.push_frame(frame);
+                        last = Some(l);
+                    }
+                    continue;
+                }
                 tick += 1;
                 let changed = signals.has_changed().unwrap_or(false);
                 let seq = *signals.borrow_and_update();
@@ -1230,6 +1337,28 @@ fn input_burst_order_and_latency() {
     }
     delays.sort_unstable();
     eprintln!("100 input batches (us): median={} p95={} max={}", delays[49], delays[94], delays[99]);
+    // No per-key sleeps or receive barriers. Include both Ctrl and Win
+    // and extended arrows alongside the UTM editor test sequence.
+    let mut expected = Vec::new();
+    for _ in 0..64 {
+        for (modifier, code) in [(0x1d,0x1e), (0x1d,0x2e), (0x1d,0x2f),
+                                 (0x1d,0x2c), (0x5b,0x4b), (0x5b,0x4d)] {
+            let ext = modifier == 0x5b;
+            let batch = [key(modifier,ext,false), key(code,ext,false),
+                         key(code,ext,true), key(modifier,ext,true)];
+            for out in st.process_fastpath_input(&mut img, &batch).unwrap() {
+                if let ActiveStageOutput::ResponseFrame(f) = out { framed.write_all(&f).unwrap(); }
+            }
+            expected.extend([u16::from(modifier), u16::from(code),
+                             256 + u16::from(code), 256 + u16::from(modifier)]);
+        }
+    }
+    framed.get_inner_mut().0.flush().unwrap();
+    for (index, value) in expected.into_iter().enumerate() {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().1, value, "event {index}");
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    eprintln!("384 consecutive chords, 1536 ordered keyboard events");
 }
 
 #[test]
@@ -1342,4 +1471,61 @@ fn mstsc_missing_fastpath_bytes_uses_acknowledged_payload() {
             else { panic!("missing rate") };
         assert!((65_536 * 8 / elapsed..=65_536 * 8 / 8).contains(&rate), "rate {rate}");
     }
+}
+
+#[test]
+fn rapid_guest_shortcuts_over_fastpath() {
+    use mrdp_core::session::{Callbacks, InputHandler, Session};
+    static EVENTS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    extern "C" fn observe(batch: *mut std::ffi::c_void) {
+        // Consume exactly once, without injecting anything into macOS.
+        unsafe {
+            let kind = mrdp_core::mrdp_input_kind(batch);
+            let (mut x, mut y) = (0., 0.);
+            let target = mrdp_core::mrdp_guest_target(batch, &mut x, &mut y);
+            mrdp_core::mrdp_discard_keys(batch);
+            if kind != 2 {
+                EVENTS.lock().unwrap().push(if target == 3 && kind == 0 { 4 } else { kind });
+            }
+        }
+    }
+    let session = Arc::new(Session::new(Callbacks {
+        ctx: std::ptr::null_mut(), on_ui: None, on_state: None, on_keys: Some(observe),
+    }, Config::default()));
+    session.set_guest_ctrl(true);
+    let port = free_port();
+    let _tx = start_with_hint(port, InputHandler(session), test_frame(), false, DesktopSize { width: W, height: H });
+    let (result, mut framed) = connect(port, USER, PASS, PLAIN_BITMAP).unwrap();
+    let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+    let mut st = stage(&result);
+    assert!(wait_for_image(&mut st, &mut framed, &mut image));
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..200 {
+        let edit = [0x1e, 0x2e, 0x2d, 0x2f, 0x2c][i % 5];
+        let arrow = if i % 2 == 0 { 0x4b } else { 0x4d };
+        for (code, extended) in [(edit, false), (arrow, true)] {
+            input.push(key(29, false, false));
+            if extended { input.push(key(91, true, false)); }
+            input.push(key(code, extended, false));
+            input.push(key(29, false, true));
+            if extended { input.push(key(91, true, true)); }
+            input.push(key(code, extended, true));
+            expected.extend([if extended { 1 } else { 4 }, 3]);
+        }
+    }
+    // Split inside chords, without artificial inter-key delays.
+    for chunk in input.chunks(13) {
+        for out in st.process_fastpath_input(&mut image, chunk).unwrap() {
+            if let ActiveStageOutput::ResponseFrame(f) = out { framed.write_all(&f).unwrap(); }
+        }
+    }
+    framed.get_inner_mut().0.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while EVENTS.lock().unwrap().len() < expected.len() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let got = EVENTS.lock().unwrap().clone();
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(got, expected);
 }

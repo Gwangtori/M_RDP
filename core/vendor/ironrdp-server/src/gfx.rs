@@ -106,3 +106,37 @@ impl core::fmt::Display for EgfxServerMessage {
         }
     }
 }
+
+// M_RDP uses the standard graphics channel for lossless desktop frames.
+pub(crate) struct DesktopHandler {
+    ack: tokio::sync::watch::Sender<Option<u32>>,
+    pub refresh: Arc<tokio::sync::Notify>,
+    pub last: Option<std::time::Instant>,
+}
+
+impl GraphicsPipelineHandler for DesktopHandler {
+    fn capabilities_advertise(&mut self, _: &ironrdp_egfx::pdu::CapabilitiesAdvertisePdu) {}
+    fn preferred_capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        use ironrdp_egfx::pdu::*;
+        vec![
+            CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE },
+            CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+        ]
+    }
+    fn on_ready(&mut self, caps: &ironrdp_egfx::pdu::CapabilitySet) {
+        tracing::info!(?caps, "RDPGFX desktop ready");
+        self.refresh.notify_one();
+    }
+    fn on_frame_ack(&mut self, id: u32, depth: u32, decoded: u32) {
+        self.ack.send_replace((depth != u32::MAX).then_some(id));
+        if self.last.is_none_or(|at| at.elapsed().as_secs() >= 5) {
+            tracing::info!(id, depth, decoded, "RDPGFX client acknowledged");
+            self.last = Some(std::time::Instant::now());
+        }
+    }
+    fn on_close(&mut self) { self.refresh.notify_one(); }
+}
+
+pub(crate) fn desktop(ack: tokio::sync::watch::Sender<Option<u32>>, refresh: Arc<tokio::sync::Notify>) -> GfxServerHandle {
+    Arc::new(Mutex::new(GraphicsPipelineServer::new(Box::new(DesktopHandler { ack, refresh, last: None }))))
+}

@@ -63,6 +63,12 @@ final class ServerController {
         set { UserDefaults.standard.set(newValue, forKey: "preventSleep") }
     }
 
+    /// 외부(공인 IP) 주소의 접속도 받는다 (포트포워딩용). 기본은 꺼짐: 같은 사설망에서만.
+    static var allowExternal: Bool {
+        get { UserDefaults.standard.object(forKey: "allowExternal") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "allowExternal"); mrdp_set_allow_external(newValue) }
+    }
+
     /// 접속이 없어도 화면을 켜 둔다 (화면이 꺼지면 잠기면서 원격 화면이 잠금 화면이 됨)
     static var keepDisplayOn: Bool {
         get { UserDefaults.standard.object(forKey: "keepDisplayOn") as? Bool ?? false }
@@ -71,6 +77,31 @@ final class ServerController {
 
     private static var nextInputWarning: UInt64 = 0
     private static let sequencer = InputSequencer(current: InputSourceSwitcher.currentSourceID)
+    private static var localGuest = false
+
+    // A click on the local VM display is forwarded back to the same RDP
+    // session. Check the top window at the mapped Mac point, not the cursor
+    // location in Windows. Always let button-up and modifier releases through.
+    private static func destination(_ batch: UnsafeMutableRawPointer?) -> Int32? {
+        guard localGuest else { return 0 }
+        var x = 0.0, y = 0.0
+        let kind = mrdp_guest_target(batch, &x, &y)
+        switch kind {
+        case 1, 3:
+            guard let app = NSWorkspace.shared.frontmostApplication,
+                  app.bundleIdentifier != "com.utmapp.UTM" else { return nil }
+            return kind == 3 ? app.processIdentifier : 0
+        case 2:
+            guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                           kCGNullWindowID) as? [[String: Any]] else { return nil }
+            let owner = GuestWindow.owner(at: CGPoint(x: x, y: y), in: windows)
+            let target = owner.flatMap { NSRunningApplication(processIdentifier: $0) }
+                ?? NSWorkspace.shared.frontmostApplication
+            return target?.bundleIdentifier == "com.utmapp.UTM" ? nil : 0
+        default: return 0
+        }
+    }
+
     private static let inputClipboard = ClipboardSync()
     private var clipboard: ClipboardSync { Self.inputClipboard }
 
@@ -111,12 +142,14 @@ final class ServerController {
                         right_alt_is_hangul: Self.rightAltIsHangul,
                         ctx: ctx,
                         on_ui: { ctx, req in
+                            let epoch = mrdp_input_epoch()
                             guard let ctx else { return }
                             let me = Unmanaged<ServerController>.fromOpaque(ctx).takeUnretainedValue()
                             DispatchQueue.main.async {
+                                guard epoch == mrdp_input_epoch() else { return }
                                 me.clipboard.deliver(paste: false) { _ in
                                     ServerController.sequencer.submit(0) { send in
-                                        if send { me.handleUI(req) }
+                                        if send && epoch == mrdp_input_epoch() { me.handleUI(req) }
                                     }
                                 }
                             }
@@ -124,6 +157,7 @@ final class ServerController {
                         on_keys: { batch in
                             guard let batch else { return }
                             // 포커스를 바꾸는 클릭, 한/영 전환, 키 입력을 같은 큐에서 처리한다.
+                            let epoch = mrdp_input_epoch()
                             let address = UInt(bitPattern: batch)
                             let queued = DispatchTime.now().uptimeNanoseconds
                             DispatchQueue.main.async {
@@ -131,13 +165,36 @@ final class ServerController {
                                 let ptr = UnsafeMutableRawPointer(bitPattern: address)
                                 let paste = mrdp_is_paste(ptr)
                                 let clipboard = ServerController.inputClipboard
+                                let kind = mrdp_input_kind(ptr)
+                                func valid() -> Bool {
+                                    InputSequencer.accepts(kind, epoch: epoch, current: mrdp_input_epoch())
+                                }
+                                guard valid() else { mrdp_discard_keys(ptr); return }
+                                if kind == 2 {
+                                    clipboard.resetInput()
+                                    ServerController.sequencer.reset()
+                                    mrdp_release_remote_modifiers()
+                                    mrdp_post_keys(ptr, 0)
+                                    return
+                                }
                                 clipboard.deliver(paste: paste) { send in
-                                    guard send else { mrdp_discard_keys(ptr); return }
-                                    ServerController.sequencer.submit(mrdp_input_kind(ptr)) { active in
-                                        guard active else { mrdp_discard_keys(ptr); return }
+                                    guard send, valid() else { mrdp_discard_keys(ptr); return }
+                                    let pasteTarget = paste ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+                                    ServerController.sequencer.submit(kind, paste: paste) { active in
+                                        guard active, valid(),
+                                              !paste || (pasteTarget != nil && pasteTarget == NSWorkspace.shared.frontmostApplication?.processIdentifier),
+                                              let pid = ServerController.destination(ptr) else { mrdp_discard_keys(ptr); return }
                                         if paste { clipboard.prepareRemotePaste() }
-                                        if mrdp_is_copy_or_cut(ptr) { clipboard.beginRemoteCopy() }
-                                        mrdp_post_keys(ptr)
+                                        if mrdp_is_copy_or_cut(ptr) {
+                                            clipboard.beginRemoteCopy()
+                                            let before = NSPasteboard.general.changeCount
+                                            ServerController.sequencer.expectCopy {
+                                                NSPasteboard.general.changeCount != before &&
+                                                    NSPasteboard.general.types?.isEmpty == false
+                                            }
+                                        }
+                                        if kind == 1 { ServerController.log("Spaces shortcut dispatched") }
+                                        mrdp_post_keys(ptr, pid)
                                     }
                                 }
                                 if wait >= 100 && queued > ServerController.nextInputWarning {
@@ -191,6 +248,7 @@ final class ServerController {
         cursor.stop()
         clipboard.stop()
         Self.sequencer.reset()
+        mrdp_release_remote_modifiers()
         DisplayModeManager.restore()
         preventDisplaySleep(false)
         preventSystemSleep(false)
@@ -229,7 +287,13 @@ final class ServerController {
         case MRDP_UI_TOGGLE_INPUT_SOURCE:
             let before = InputSourceSwitcher.currentSourceID() ?? "?"
             let result = InputSourceSwitcher.toggle()
-            if let result { Self.sequencer.expectSource(result) }
+            if let result, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                Self.sequencer.expectSource(result) {
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                          InputSourceSwitcher.currentSourceID() == before else { return }
+                    InputSourceSwitcher.reselect(result)
+                }
+            } else if let result { Self.sequencer.expectSource(result) }
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
             // 바로 읽으면 아직 안 바뀐 값이 나올 수 있어서 잠시 뒤 실제 상태도 남긴다.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -253,6 +317,9 @@ final class ServerController {
         switch st {
         case MRDP_STATE_CONNECTED:
             state = .connected
+            Self.localGuest = ClipboardSync.utmPeer()
+            Self.sequencer.localGuest = Self.localGuest
+            mrdp_set_guest_ctrl(Self.localGuest)
             sendFrontmostApp()
             // Windows 창에 맞는 Mac 해상도로 바꾼 뒤 캡처를 시작한다 (1:1로 보내 선명하게).
             var mw: UInt32 = 0, mh: UInt32 = 0
@@ -273,12 +340,16 @@ final class ServerController {
             cursor.stop()
             clipboard.stop()
             Self.sequencer.reset()
+            mrdp_release_remote_modifiers()
             DisplayModeManager.restore()
             applyPowerSettings()
         case MRDP_STATE_ERROR:
             state = .error("서버 오류 (포트 \(port)가 이미 사용 중일 수 있습니다). 로그를 확인하세요.")
             capturer.stopWatching()
             cursor.stop()
+            clipboard.stop()
+            Self.sequencer.reset()
+            mrdp_release_remote_modifiers()
         default:
             break
         }
@@ -289,6 +360,12 @@ final class ServerController {
     private func installObservers() {
         guard observers.isEmpty else { return }
         let ws = NSWorkspace.shared.notificationCenter
+        observers.append(ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil,
+                                        queue: .main) { _ in
+            MainActor.assumeIsolated {
+                if Self.sequencer.spaceChanged() { Self.log("Spaces change observed after shortcut") }
+            }
+        })
         observers.append(ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil,
                                         queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.sendFrontmostApp() }
@@ -320,6 +397,7 @@ final class ServerController {
         pairs.withUnsafeBufferPointer { mrdp_set_display_modes($0.baseAddress, pairs.count / 2) }
         mrdp_set_match_display_mode(Self.matchResolution)
         mrdp_set_fill_height(Self.fillHeight)
+        mrdp_set_allow_external(Self.allowExternal)
     }
 
     func setMatchResolution(_ on: Bool) {

@@ -125,7 +125,7 @@ type PhysKey = (u8, bool);
 /// 누른 키 하나가 Mac 쪽에 무엇으로 나갔는지 기록한다. 뗄 때 같은 키를 떼기 위해서다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Emitted {
-    Key { code: u16, flags_override: Option<u64> },
+    Key { code: u16, flags_override: Option<u64>, guest_release: Option<u64> },
     Modifier { code: u16 },
     /// Mac 쪽에 아무것도 보내지 않은 키 (Caps Lock, 한/영 등)
     Nothing,
@@ -158,13 +158,28 @@ pub struct KeyMapper {
     unicode_shortcuts: [bool; 64],
     /// 현재 Mac 쪽에 눌려 있는 수정자 키코드
     mac_mods: Vec<u16>,
+    // In a guest on the same Mac a standalone Cmd can feed back as Win.
+    // Preserve the flags on keys, Unicode and clicks, including their releases.
+    pub(crate) guest_ctrl: bool,
+    virtual_mods: Vec<u16>,
+    guest_caps: Option<std::time::Instant>,
     pressed: HashMap<PhysKey, Emitted>,
     /// Alt+Tab으로 ⌘를 대신 누르고 있는 중
     alt_tab_active: bool,
-    last_space: Option<std::time::Instant>,
+    last_space: Option<(u8, std::time::Instant)>,
     /// 한국어 키보드의 한/영·한자 전용 키를 마지막으로 누른 시각.
     /// 이 키들은 뗌 신호 없이 누름만 오는 경우가 있어서, "눌린 상태"로 추적하면 두 번째부터 무시된다.
     last_ime_key: Option<(u8, std::time::Instant)>,
+}
+
+pub(crate) fn modifier_flag(code: u16) -> u64 {
+    match code {
+        vk::COMMAND | vk::RIGHT_COMMAND => flags::COMMAND,
+        vk::CONTROL | vk::RIGHT_CONTROL => flags::CONTROL,
+        vk::OPTION | vk::RIGHT_OPTION => flags::OPTION,
+        vk::SHIFT | vk::RIGHT_SHIFT => flags::SHIFT,
+        _ => 0,
+    }
 }
 
 impl KeyMapper {
@@ -176,6 +191,9 @@ impl KeyMapper {
             high_surrogate: [None; 2],
             unicode_shortcuts: [false; 64],
             mac_mods: Vec::new(),
+            guest_ctrl: false,
+            virtual_mods: Vec::new(),
+            guest_caps: None,
             pressed: HashMap::new(),
             alt_tab_active: false,
             last_space: None,
@@ -194,21 +212,23 @@ impl KeyMapper {
 
     /// 현재 Mac 수정자 플래그
     pub fn flags(&self) -> u64 {
-        let mut f = 0;
-        for &m in &self.mac_mods {
-            f |= match m {
-                vk::COMMAND | vk::RIGHT_COMMAND => flags::COMMAND,
-                vk::CONTROL | vk::RIGHT_CONTROL => flags::CONTROL,
-                vk::OPTION | vk::RIGHT_OPTION => flags::OPTION,
-                vk::SHIFT | vk::RIGHT_SHIFT => flags::SHIFT,
-                _ => 0,
-            };
-        }
-        f
+        self.mac_mods.iter().fold(0, |mask, &code| mask | modifier_flag(code))
+    }
+
+    // A Space switch can take focus away from the local VM before Win or
+    // Ctrl comes up. Never time out an unrelated key, IME or Alt-Tab chord.
+    pub(crate) fn guest_space_only(&self) -> bool {
+        self.guest_ctrl && self.last_space.is_some() && !self.pressed.is_empty()
+            && !self.alt_tab_active && self.pressed.iter().all(|(phys, key)| {
+                matches!(phys, (sc::LWIN | sc::RWIN, true) | (sc::CTRL, _))
+                    || matches!(key, Emitted::Key { code: vk::LEFT | vk::RIGHT,
+                        flags_override: Some(flags::CONTROL), .. })
+            })
     }
 
     /// 스캔코드 키 이벤트 처리
     pub fn key(&mut self, code: u8, extended: bool, down: bool) -> Vec<Action> {
+        if (code, extended) != (sc::CAPS, false) { self.guest_caps = None; }
         self.high_surrogate = [None; 2];
         if !down && !extended {
             if let Some(held) = self.unicode_shortcuts.get_mut(usize::from(code)) { *held = false; }
@@ -218,6 +238,7 @@ impl KeyMapper {
 
     /// 유니코드 입력 (화상 키보드 등)
     pub fn unicode(&mut self, ch: u16, down: bool) -> Vec<Action> {
+        self.guest_caps = None;
         let pending = &mut self.high_surrogate[down as usize];
         let high = pending.take();
         let scalar = match ch {
@@ -263,14 +284,16 @@ impl KeyMapper {
         let keys: Vec<(PhysKey, Emitted)> = self.pressed.drain().collect();
         // 일반 키를 먼저 떼고 수정자를 나중에 뗀다.
         for (_, e) in keys.iter() {
-            if let Emitted::Key { code, flags_override } = *e {
-                out.push(Action::Key { code, down: false, flags: flags_override.unwrap_or(self.flags()) });
+            if let Emitted::Key { code, flags_override, guest_release } = *e {
+                out.push(Action::Key { code, down: false, flags: guest_release.or(flags_override).unwrap_or(self.flags()) });
             }
         }
         while let Some(code) = self.mac_mods.pop() {
+            if self.take_virtual(code) { continue; }
             out.push(Action::Modifier { code, down: false, flags: self.flags() });
         }
         self.last_ime_key = None;
+        self.guest_caps = None;
         self.last_space = None;
         self.high_surrogate = [None; 2];
         self.unicode_shortcuts.fill(false);
@@ -320,9 +343,18 @@ impl KeyMapper {
         }
     }
 
+    fn take_virtual(&mut self, code: u16) -> bool {
+        if let Some(i) = self.virtual_mods.iter().position(|&c| c == code) {
+            self.virtual_mods.swap_remove(i);
+            return true;
+        }
+        false
+    }
+
     fn release_mac_mod(&mut self, code: u16, out: &mut Vec<Action>) {
         if let Some(i) = self.mac_mods.iter().position(|&c| c == code) {
             self.mac_mods.remove(i);
+            if self.take_virtual(code) { return; }
             out.push(Action::Modifier { code, down: false, flags: self.flags() });
         }
     }
@@ -372,6 +404,18 @@ impl KeyMapper {
         }
         if phys == (sc::CAPS, false) {
             if !self.pressed.contains_key(&phys) {
+                // UTM can send two complete make/break pairs 0–24 ms apart.
+                // Only pair adjacent plain Caps events, never dedicated IME keys.
+                if self.guest_ctrl && !self.win.shift() {
+                    let now = std::time::Instant::now();
+                    let paired = self.guest_caps.take().is_some_and(|t|
+                        now.duration_since(t) < std::time::Duration::from_millis(35));
+                    if paired {
+                        self.pressed.insert(phys, Emitted::Nothing);
+                        return out;
+                    }
+                    self.guest_caps = Some(now);
+                }
                 out.push(if self.win.shift() { Action::ToggleCapsLock } else { Action::ToggleInputSource });
             }
             self.pressed.insert(phys, Emitted::Nothing);
@@ -383,23 +427,54 @@ impl KeyMapper {
             if self.pressed.contains_key(&phys) {
                 return out; // 오토리피트
             }
+            // A fresh modifier press starts another chord even if mstsc
+            // dropped the previous arrow-up. A held modifier repeats above.
+            if self.guest_ctrl && matches!(phys, (sc::CTRL, _) | (sc::LWIN | sc::RWIN, true)) {
+                self.last_space = None;
+            }
             if let Some(target) = self.modifier_target(code, ext) {
-                self.press_mac_mod(target, &mut out);
+                // Posting a separate Win-as-Control event can feed back
+                // into the local VM before its next arrow reaches mstsc.
+                let guest_win = matches!(phys, (sc::LWIN | sc::RWIN, true));
+                if self.guest_ctrl && (guest_win || matches!(target, vk::COMMAND | vk::RIGHT_COMMAND))
+                    && !self.mac_mods.contains(&target) {
+                    self.mac_mods.push(target);
+                    self.virtual_mods.push(target);
+                } else {
+                    self.press_mac_mod(target, &mut out);
+                }
                 self.pressed.insert(phys, Emitted::Modifier { code: target });
             }
             return out;
         }
 
         self.last_ime_key = None;
-        // A held arrow can repeat at 30 Hz. Limit only repeated makes,
-        // never a fresh press after key-up or the opposite direction.
-        if matches!(phys, (sc::LEFT | sc::RIGHT, true)) && self.flags() == flags::CONTROL {
-            if self.pressed.contains_key(&phys)
-                && self.last_space.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(520)) {
+        // UTM and Windows may consume the Windows key before mstsc sees
+        // it. Provide a guest-only chord which does not use that key.
+        let plain_ctrl = self.win.ctrl() && !self.win.alt() && !self.win.shift()
+            && !self.win.lwin && !self.win.rwin;
+        let guest_space = self.guest_ctrl && plain_ctrl && matches!(phys, (0x57 | 0x58, false));
+        let desktop_chord = self.win.ctrl() && (self.win.lwin || self.win.rwin)
+            && !self.win.alt() && !self.win.shift();
+        let arrow_space = matches!(phys, (sc::LEFT | sc::RIGHT, true))
+            && (self.flags() == flags::CONTROL || desktop_chord);
+        // Never turn a held desktop key into a plain arrow or F-key when
+        // the modifier is released first, or change a held F-key into an arrow.
+        let held_space = matches!(self.pressed.get(&phys), Some(Emitted::Key {
+            code: vk::LEFT | vk::RIGHT, flags_override: Some(flags::CONTROL), ..
+        }));
+        if held_space && !(guest_space || arrow_space) { return out; }
+        if (guest_space || arrow_space) && (held_space || !self.pressed.contains_key(&phys)) {
+            if held_space && self.last_space.is_some_and(|(last, t)| last == code
+                && t.elapsed() < std::time::Duration::from_millis(520)) {
                 return out;
             }
-            self.last_space = Some(std::time::Instant::now());
+            self.last_space = Some((code, std::time::Instant::now()));
+            let arrow = if matches!(code, sc::LEFT | 0x57) { vk::LEFT } else { vk::RIGHT };
+            self.emit_key(phys, arrow, Some(flags::CONTROL), &mut out);
+            return out;
         }
+        self.last_space = None;
         // Re-evaluate word movement, deletion and tab switching on repeat.
         // Keep the original virtual key for key-up and for all remapped keys.
         if matches!(phys, (sc::LEFT | sc::RIGHT | sc::DELETE, true)
@@ -416,7 +491,7 @@ impl KeyMapper {
         }
         // Other repeats keep the original mapping.
         if let Some(&prev) = self.pressed.get(&phys) {
-            if let Emitted::Key { code, flags_override } = prev {
+            if let Emitted::Key { code, flags_override, .. } = prev {
                 out.push(Action::Key { code, down: true, flags: flags_override.unwrap_or(self.flags()) });
             }
             return out;
@@ -516,7 +591,10 @@ impl KeyMapper {
 
     fn emit_key(&mut self, phys: PhysKey, code: u16, flags_override: Option<u64>, out: &mut Vec<Action>) {
         out.push(Action::Key { code, down: true, flags: flags_override.unwrap_or(self.flags()) });
-        self.pressed.insert(phys, Emitted::Key { code, flags_override });
+        // Keep the key-up on the same PID delivery path even if Ctrl came
+        // up first. Repeats must still follow the current modifier state.
+        let guest_release = if self.guest_ctrl { crate::guest_edit(out).map(|(_, _, f)| f) } else { None };
+        self.pressed.insert(phys, Emitted::Key { code, flags_override, guest_release });
     }
 
     fn key_up(&mut self, code: u8, ext: bool) -> Vec<Action> {
@@ -543,8 +621,8 @@ impl KeyMapper {
         }
 
         match emitted {
-            Some(Emitted::Key { code, flags_override }) => {
-                out.push(Action::Key { code, down: false, flags: flags_override.unwrap_or(self.flags()) });
+            Some(Emitted::Key { code, flags_override, guest_release }) => {
+                out.push(Action::Key { code, down: false, flags: guest_release.or(flags_override).unwrap_or(self.flags()) });
             }
             Some(Emitted::Modifier { code }) => {
                 self.release_if_unused(code, &mut out);
@@ -680,6 +758,146 @@ mod tests {
     }
 
     #[test]
+    fn guest_edit_keyup_stays_local_after_ctrl_up_without_extending_shortcuts() {
+        let mut m = km();
+        m.guest_ctrl = true;
+        for scan in [0x1e, 0x2c, 0x2d, 0x2e, 0x2f] {
+            m.key(sc::CTRL, false, true);
+            let mac = scancode_to_mac(scan, false).unwrap();
+            assert_eq!(keys(&m.key(scan, false, true)), [(mac, true, COMMAND)]);
+            m.key(sc::CTRL, false, false);
+            assert_eq!(keys(&m.key(scan, false, false)), [(mac, false, COMMAND)]);
+            assert_eq!(keys(&m.key(scan, false, true)), [(mac, true, 0)]);
+            assert_eq!(keys(&m.key(scan, false, false)), [(mac, false, 0)]);
+        }
+    }
+
+    #[test]
+    fn rapid_ctrl_alphabet_both_sides_with_and_without_shift() {
+        // PC Set 1 and Mac ANSI codes in alphabetical order, independent of the mapper.
+        let pc = [30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44];
+        let mac = [0,11,8,2,14,3,5,4,34,38,40,37,46,45,31,35,12,15,1,17,32,9,13,7,16,6];
+        for guest in [false, true] {
+            for right in [false, true] {
+                for shift in [false, true] {
+                    let mut m = km();
+                    m.guest_ctrl = guest;
+                    m.key(sc::CTRL, right, true);
+                    if shift { m.key(0x2a, false, true); }
+                    for (code, target) in pc.into_iter().zip(mac) {
+                        let redo = code == sc::Y && !shift;
+                        let expected = if redo { vk::ANSI_Z } else { target };
+                        let flags = COMMAND | if shift || redo { SHIFT } else { 0 };
+                        for down in [true, false] {
+                            assert_eq!(keys(&m.key(code, false, down)), vec![(expected, down, flags)]);
+                        }
+                    }
+                    if shift { m.key(0x2a, false, false); }
+                    m.key(sc::CTRL, right, false);
+                    assert_eq!(m.flags(), 0);
+                    assert!(m.release_all().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guest_space_new_chord_after_missing_arrow_release() {
+        let mut m = km();
+        m.guest_ctrl = true;
+        for _ in 0..8 {
+            m.key(sc::CTRL, false, true);
+            m.key(sc::LWIN, true, true);
+            assert_eq!(keys(&m.key(sc::LEFT, true, true)), [(vk::LEFT, true, CONTROL)]);
+            assert!(m.key(sc::LEFT, true, true).is_empty());
+            assert!(m.guest_space_only());
+            m.key(sc::LWIN, true, false);
+            m.key(sc::CTRL, false, false);
+        }
+        m.release_all();
+        assert!(!m.guest_space_only());
+    }
+
+    #[test]
+    fn local_windows_chords_do_not_feed_control_back_into_the_guest() {
+        let mut m = km();
+        m.guest_ctrl = true;
+        for win in [sc::LWIN, sc::RWIN] {
+            for scan in [sc::LEFT, sc::RIGHT].into_iter().cycle().take(100) {
+                assert!(m.key(sc::CTRL,false,true).is_empty());
+                assert!(m.key(win,true,true).is_empty());
+                let arrow = if scan == sc::LEFT { vk::LEFT } else { vk::RIGHT };
+                assert_eq!(keys(&m.key(scan,true,true)), [(arrow,true,CONTROL)]);
+                assert!(m.key(win,true,false).is_empty());
+                assert!(m.key(sc::CTRL,false,false).is_empty());
+                assert_eq!(keys(&m.key(scan,true,false)), [(arrow,false,CONTROL)]);
+                assert_eq!(m.flags(),0);
+            }
+        }
+    }
+
+    #[test]
+    fn guest_terminal_win_does_not_emit_a_standalone_command() {
+        let mut m = km();
+        m.guest_ctrl = true;
+        m.set_terminal_mode(true);
+        for win in [sc::LWIN, sc::RWIN] {
+            assert!(m.key(win, true, true).is_empty());
+            assert_eq!(keys(&m.key(sc::C, false, true)), [(vk::ANSI_C, true, COMMAND)]);
+            m.key(sc::C, false, false);
+            assert!(m.key(win, true, false).is_empty());
+            assert_eq!(m.flags(), 0);
+        }
+    }
+
+    #[test]
+    fn guest_spaces_keep_direction_across_early_ctrl_release() {
+        let mut m = km();
+        for (scan, arrow) in [(0x57, vk::LEFT), (0x58, vk::RIGHT)] {
+            m.key(sc::CTRL, false, true);
+            assert_eq!(keys(&m.key(scan,false,true))[0].0, scancode_to_mac(scan,false).unwrap());
+            m.release_all();
+            m.guest_ctrl = true;
+            for _ in 0..100 {
+                m.key(sc::CTRL,false,true);
+                assert_eq!(keys(&m.key(scan,false,true)), vec![(arrow,true,flags::CONTROL)]);
+                m.key(sc::CTRL,false,false);
+                assert!(m.key(scan,false,true).is_empty());
+                assert_eq!(keys(&m.key(scan,false,false)), vec![(arrow,false,flags::CONTROL)]);
+                assert_eq!(m.flags(),0);
+            }
+            m.guest_ctrl = false;
+        }
+    }
+
+    #[test]
+    fn guest_ctrl_no_standalone_win_feedback() {
+        let mut m = km();
+        m.guest_ctrl = true;
+        for _ in 0..100 {
+            for code in [0x1e, sc::C, 0x2d, sc::V, 0x2c] {
+                assert!(m.key(sc::CTRL,false,true).is_empty());
+                assert_eq!(m.flags(), flags::COMMAND);
+                for down in [true,false] {
+                    assert_eq!(keys(&m.key(code,false,down)), vec![(scancode_to_mac(code,false).unwrap(),down,flags::COMMAND)]);
+                }
+                assert!(m.key(sc::CTRL,false,false).is_empty());
+                assert_eq!(m.flags(),0);
+            }
+        }
+        m.key(sc::CTRL,true,true);
+        assert!(m.release_all().is_empty());
+        m.set_terminal_mode(true);
+        assert!(!m.key(sc::CTRL,false,true).is_empty());
+        assert_eq!(m.flags(),flags::CONTROL);
+        m.release_all();
+        m.set_terminal_mode(false);
+        m.key(sc::ALT,false,true);
+        assert!(m.key(sc::TAB,false,true).iter().any(|a| matches!(a,Action::Modifier {code:vk::COMMAND,down:true,..})));
+        assert!(m.release_all().iter().any(|a| matches!(a,Action::Modifier {code:vk::COMMAND,down:false,..})));
+    }
+
+    #[test]
     fn ctrl_c_becomes_cmd_c() {
         let mut m = km();
         let a = m.key(sc::CTRL, false, true);
@@ -696,6 +914,28 @@ mod tests {
         let mut m = km();
         assert_eq!(m.key(sc::LWIN, true, true)[0], Action::Modifier { code: vk::CONTROL, down: true, flags: CONTROL });
         assert_eq!(m.key(sc::ALT, false, true)[0], Action::Modifier { code: vk::OPTION, down: true, flags: CONTROL | OPTION });
+    }
+
+    #[test]
+    fn guest_caps_pairs_do_not_cancel_the_language_change() {
+        let mut m = km();
+        m.guest_ctrl = true;
+        let tap = |m: &mut KeyMapper| {
+            let a = m.key(sc::CAPS, false, true);
+            m.key(sc::CAPS, false, false);
+            a
+        };
+        assert_eq!(tap(&mut m), vec![Action::ToggleInputSource]);
+        assert!(tap(&mut m).is_empty());
+        assert_eq!(tap(&mut m), vec![Action::ToggleInputSource]);
+        m.key(sc::C,false,true);
+        m.key(sc::C,false,false);
+        assert_eq!(tap(&mut m), vec![Action::ToggleInputSource]);
+        m.guest_caps = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        assert_eq!(tap(&mut m), vec![Action::ToggleInputSource]);
+        m.release_all();
+        assert_eq!(tap(&mut m), vec![Action::ToggleInputSource]);
+        for _ in 0..2 { assert_eq!(m.key(sc::HANGUL,false,true), vec![Action::ToggleInputSource]); }
     }
 
     #[test]

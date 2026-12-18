@@ -489,11 +489,14 @@ pub struct RdpServer {
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
     #[cfg(feature = "egfx")]
     gfx_handle: Option<crate::gfx::GfxServerHandle>,
+    #[cfg(feature = "egfx")]
+    desktop_ack: tokio::sync::watch::Sender<Option<u32>>,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: tokio::sync::watch::Sender<Option<Credentials>>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
     local_addr: Option<SocketAddr>,
+    frame_ack_log: Option<(std::time::Instant, u64)>,
     autodetect: Option<AutoDetectManager>,
     connection_handler: Option<Box<dyn ConnectionHandler>>,
     /// True while the client has sent `SuppressOutput { desktop_rect: None }`
@@ -595,11 +598,14 @@ impl RdpServer {
             gfx_factory,
             #[cfg(feature = "egfx")]
             gfx_handle: None,
+            #[cfg(feature = "egfx")]
+            desktop_ack: tokio::sync::watch::channel(None).0,
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             creds: tokio::sync::watch::channel(None).0,
             credential_validator: None,
             local_addr: None,
+            frame_ack_log: None,
             autodetect: None,
             connection_handler,
             display_suppressed: display_suppressed.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
@@ -750,6 +756,7 @@ impl RdpServer {
         #[cfg(feature = "egfx")]
         let dvc = {
             let mut dvc = dvc;
+            self.gfx_handle = None;
             if let Some(gfx_factory) = self.gfx_factory.as_deref() {
                 if let Some((bridge, handle)) = gfx_factory.build_server_with_handle() {
                     self.gfx_handle = Some(handle);
@@ -759,6 +766,11 @@ impl RdpServer {
                     let gfx_server = ironrdp_egfx::server::GraphicsPipelineServer::new(handler);
                     dvc = dvc.with_dynamic_channel(gfx_server);
                 }
+            } else {
+                self.desktop_ack = tokio::sync::watch::channel(None).0;
+                let handle = crate::gfx::desktop(self.desktop_ack.clone(), self.refresh_requested.clone());
+                dvc = dvc.with_dynamic_channel(crate::gfx::GfxDvcBridge::new(handle.clone()));
+                self.gfx_handle = Some(handle);
             }
             dvc
         };
@@ -1117,7 +1129,7 @@ impl RdpServer {
         // After a translated frame the fine-detail repair can be large.
         // If another frame is already available, avoid spending 80ms on
         // obsolete pixels. Keep the next full update non-interruptible.
-        let skip_after = Duration::from_millis(if encoder.sliding || encoder.held_before { 28 } else { 80 });
+        let skip_after = Duration::from_millis(if encoder.sliding { 28 } else { 80 });
         let frame_start = std::time::Instant::now();
         let mut last_yield = frame_start;
         let mut encoder_iter = encoder.update(update);
@@ -1128,8 +1140,8 @@ impl RdpServer {
             };
 
             let mut fragmenter = fragmenter.context("error while encoding")?;
-            if fragmenter.size_hint() > buffer.len() {
-                buffer.resize(fragmenter.size_hint(), 0);
+            if buffer.len() < 65536 {
+                buffer.resize(65536, 0);
             }
 
             let measure = if let Some((channel, server)) = probe.filter(|_| fragmenter.data.len() >= 32 * 1024) {
@@ -1140,7 +1152,7 @@ impl RdpServer {
                 }
                 seq.map(|seq| (channel, seq))
             } else { None };
-            while let Some(len) = fragmenter.next(buffer) {
+            while let Some(len) = fragmenter.next_write(&mut buffer[..65536]) {
                 let t = std::time::Instant::now();
                 writer
                     .write_all(&buffer[..len])
@@ -1341,6 +1353,11 @@ impl RdpServer {
         let mut event_writer = writer.clone();
         let ev_receiver = Arc::clone(&self.ev_receiver);
         let refresh_requested = Arc::clone(&self.refresh_requested);
+        #[cfg(feature = "egfx")]
+        let mut pacing = crate::encoder::desktop::Pacing::new(self.desktop_ack.subscribe());
+        #[cfg(feature = "egfx")]
+        let desktop = self.gfx_handle.clone().filter(|_| self.gfx_factory.is_none())
+            .zip(self.get_channel_id_by_type::<dvc::DrdynvcServer>());
         let s = Rc::new(Mutex::new(self));
 
         let this = Rc::clone(&s);
@@ -1384,11 +1401,14 @@ impl RdpServer {
             let mut settle = None;
             let mut slides = 0usize;
             let allow_slide = encoder.scrblt;
+            #[cfg(feature = "egfx")]
+            let mut output = crate::encoder::desktop::Output::default();
 
             loop {
                 // A redraw is the last whole frame sent again, after dropping the
                 // diff state, so it goes out in full even if nothing changed.
                 let mut repairing = false;
+                let mut redraw = false;
                 let next = tokio::select! {
                     () = tokio::time::sleep_until(sweep_at),
                         if !sweep_done && retries == delays.len() && last_frame.is_some() => {
@@ -1423,11 +1443,13 @@ impl RdpServer {
                     } => {
                         next_refresh = None;
                         retries += 1;
+                        redraw = true;
                         info!(retries, "startup full redraw");
                         encoder.reset_framebuffer();
                         Ok(last_frame.clone().map(DisplayUpdate::Bitmap))
                     }
                     () = refresh_requested.notified(), if last_frame.is_some() => {
+                        redraw = true;
                         info!("client asked for a redraw: sending the whole screen");
                         encoder.reset_framebuffer();
                         Ok(last_frame.clone().map(DisplayUpdate::Bitmap))
@@ -1437,6 +1459,7 @@ impl RdpServer {
                     Ok(Some(update)) => {
                         let is_frame = matches!(update, DisplayUpdate::Bitmap(_));
                         let t = std::time::Instant::now();
+                        let before_bytes = stats.bytes;
                         let before_write = stats.write;
                         match &update {
                             DisplayUpdate::Bitmap(b) if !repairing && b.x == 0 && b.y == 0
@@ -1448,6 +1471,78 @@ impl RdpServer {
                                 retries = 0;
                             }
                             _ => {}
+                        }
+                        #[cfg(feature = "egfx")]
+                        if let (Some((handle, svc)), DisplayUpdate::Bitmap(b)) = (&desktop, &update) {
+                            // Serialize activation with the capabilities-confirm write.
+                            let ready = {
+                                let _guard = probe_server.lock().await;
+                                let mut gfx = handle.lock().map_err(|_| anyhow::anyhow!("graphics lock"))?;
+                                if gfx.is_ready() && encoder.is_full_frame(b) && !repairing {
+                                    let (id, mapped) = output.bind(&mut gfx, b.width.get(), b.height.get(), redraw)?;
+                                    if mapped {
+                                        encoder.reset_framebuffer();
+                                        encoder.scrblt = true;
+                                        settle = None;
+                                        sweep_done = true;
+                                        next_refresh = None;
+                                        retries = delays.len();
+                                    }
+                                    Some((id, gfx.channel_id().context("graphics channel")?, gfx.drain_output()))
+                                } else { None }
+                            };
+                            if let Some((id, channel, setup)) = ready {
+                                let b = b.clone();
+                                let svc = *svc;
+                                let (enc, batches) = task::spawn_blocking(move || -> Result<_> {
+                                    use crate::encoder::desktop::{frame,wire};
+                                    let commands = frame(&mut encoder,&b,id)?;
+                                    Ok((encoder,wire(commands,setup,channel,svc,user_channel_id)?))
+                                }).await??;
+                                encoder = enc;
+                                encoder.scrblt = true;
+                                settle = encoder.sliding.then(|| tokio::time::Instant::now() + Duration::from_millis(90));
+                                if batches.is_empty() { continue; }
+                                let size = batches.iter().map(Vec::len).sum::<usize>();
+                                let measurement = message_channel_id.filter(|_| size >= 32768).and_then(|ch| {
+                                    let mut s = probe_server.try_lock().ok()?;
+                                    s.autodetect.as_mut()?.begin_bandwidth(size).map(|seq| (ch,seq))
+                                });
+                                if let Some((ch,seq)) = measurement {
+                                    display_writer.write_all(&encode_autodetect_request(AutoDetectRequest::bw_start_continuous(seq),ch,user_channel_id)?).await?;
+                                }
+                                let start = std::time::Instant::now();
+                                for data in batches {
+                                    display_writer.write_all(&data).await?;
+                                    task::yield_now().await;
+                                }
+                                if let Some((ch,seq)) = measurement {
+                                    display_writer.write_all(&encode_autodetect_request(AutoDetectRequest::bw_stop_continuous(seq),ch,user_channel_id)?).await?;
+                                }
+                                if output.take_retry() {
+                                    next_refresh = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                }
+                                stats.write += start.elapsed();
+                                stats.encode += start.duration_since(t);
+                                stats.bytes += size as u64;
+                                stats.frames += 1;
+                                stats.slowest = stats.slowest.max(t.elapsed());
+                                stats.maybe_log();
+                                // Wait before sampling the latest capture, never between
+                                // a surface copy and its corrections or under a lock.
+                                pacing.after_frame(encoder.frame_id).await;
+                                if encoder.sliding { slides += 1; }
+                                else if slides > 0 {
+                                    info!(slides, "RDPGFX horizontal frames");
+                                    slides = 0;
+                                }
+                                continue;
+                            }
+                            if output.active() {
+                                output = Default::default();
+                                encoder.reset_framebuffer();
+                                encoder.scrblt = allow_slide;
+                            }
                         }
                         match Self::dispatch_display_update(
                             update,
@@ -1465,12 +1560,6 @@ impl RdpServer {
                             (RunState::Continue, enc) => {
                                 encoder = enc;
                                 encoder.scrblt = allow_slide;
-                                if is_frame && !repairing { encoder.held_before = encoder.held; }
-                                if encoder.held {
-                                    // The first missed match is not an actual frame.
-                                    encoder.held = false;
-                                    continue;
-                                }
                                 if is_frame && !repairing {
                                     if encoder.sliding {
                                         slides += 1;
@@ -1478,7 +1567,7 @@ impl RdpServer {
                                     } else {
                                         settle = None;
                                         if slides > 0 {
-                                            info!(slides, "horizontal ScrBlt frames");
+                                            info!(slides, last_frame_id = encoder.frame_id, "horizontal ScrBlt frames");
                                             slides = 0;
                                         }
                                     }
@@ -1491,6 +1580,8 @@ impl RdpServer {
                                     if last_frame.is_some() && next_refresh.is_none() && retries < delays.len() {
                                         next_refresh = Some(tokio::time::Instant::now() + delays[retries]);
                                     }
+                                }
+                                if is_frame && stats.bytes > before_bytes {
                                     let total = t.elapsed();
                                     let write = stats.write - before_write;
                                     stats.frames += 1;
@@ -1634,8 +1725,13 @@ impl RdpServer {
         // can take. Larger ones are silently dropped (seen as black tiles that
         // only fill in where small changes, like the mouse, are drawn).
         let mut client_max_request: Option<u32> = None;
+        self.frame_ack_log = None;
+        let mut frame_ack_limit = None;
         for c in result.capabilities {
             match c {
+                CapabilitySet::FrameAcknowledge(c) => {
+                    frame_ack_limit = Some(c.max_unacknowledged_frame_count);
+                }
                 CapabilitySet::Order(mut order) => {
                     scrblt = order.get_support_flag(rdp::capability_sets::OrderSupportIndex::ScrBlt);
                 }
@@ -1751,6 +1847,8 @@ impl RdpServer {
             ?client_max_request,
             max_request_size,
             surface_bits = surface_flags.contains(CmdFlags::SET_SURFACE_BITS),
+            ?frame_ack_limit,
+            frame_markers = surface_flags.contains(CmdFlags::FRAME_MARKER),
             scrblt, codecs = ?update_codecs,
             "client display capabilities"
         );
@@ -1892,6 +1990,15 @@ impl RdpServer {
                     }
                 }
 
+                rdp::headers::ShareDataPdu::FrameAcknowledge(ack) => {
+                    // ACKs can be cumulative. Count responses, not displayed frames.
+                    let (last, count) = self.frame_ack_log.get_or_insert_with(|| (std::time::Instant::now(), 0));
+                    *count += 1;
+                    if *count == 1 || last.elapsed() >= Duration::from_secs(5) {
+                        info!(frame_id = ack.frame_id, responses = *count, "client acknowledged frame");
+                        *last = std::time::Instant::now();
+                    }
+                }
                 unexpected => {
                     warn!(?unexpected, "Unexpected share data pdu");
                 }

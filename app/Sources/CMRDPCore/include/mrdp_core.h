@@ -52,11 +52,17 @@ void mrdp_wanted_mode(uint32_t *width, uint32_t *height);
 void mrdp_set_clipboard_sync(bool on);
 uint64_t mrdp_clipboard_epoch(void);
 uint32_t mrdp_active_ipv4(void);
+/* 외부(공인 IP) 접속 허용. 기본 꺼짐 */
+void mrdp_set_allow_external(bool on);
 void mrdp_clipboard_set_local_text(const char *text);
 
 int32_t mrdp_start(const MrdpConfig *config);
 void mrdp_stop(void);
-void mrdp_post_keys(void *batch);
+int32_t mrdp_guest_target(const void *batch, double *x, double *y);
+uint64_t mrdp_input_epoch(void);
+void mrdp_release_remote_modifiers(void);
+void mrdp_set_guest_ctrl(bool enabled);
+void mrdp_post_keys(void *batch, int32_t guest_pid);
 // 0 normal, 1 Control+horizontal arrow, 2 reset, 3 key release
 int32_t mrdp_input_kind(const void *batch);
 bool mrdp_is_paste(const void *batch);

@@ -26,6 +26,10 @@ UTM Windows에서 복사한 내용이 사라지면 가상 머신의 자체 클�
 | Caps Lock | 한/영 전환 (Shift+Caps Lock = 진짜 Caps Lock) |
 | 오른쪽 Alt / 한/영 키 | 한/영 전환 |
 
+Mac 데스크톱을 좌우로 전환하려면 Ctrl+Win+← 또는 Ctrl+Win+→를 누릅니다. 같은 Mac에서 실행 중인 UTM Windows로 접속해 빠르게 오갈 때는 **Ctrl+F11(왼쪽), Ctrl+F12(오른쪽)**을 권장합니다. UTM 시험에서 Ctrl+Win+방향키 일부가 서버까지 전달되지 않았습니다. 이 환경에서는 두 기능키 조합이 데스크톱 전환에 쓰이므로 앱에서 같은 단축키를 사용할 수 없습니다.
+
+0.2.88부터 UTM에서 전환 키만 눌린 상태로 1.5초 동안 입력이 없으면 해당 키를 해제합니다. 전환 후 보조 키를 계속 누르고 있었다면 다시 눌러 주세요.
+
 Windows에서 쓰던 습관도 맞춰 줍니다: Ctrl+←/→ 단어 이동, Home/End 줄 처음/끝, Ctrl+Backspace 단어 지우기, Alt+Tab 앱 전환, Ctrl+Y 다시 실행, PrtSc 스크린샷, Ctrl+Alt+End 강제 종료 창. 터미널 앱(Terminal, iTerm2 등)에서는 Ctrl이 ⌃ Control로 돌아갑니다. Ctrl+Shift+C/V 같은 조합은 ⌘로 보냅니다. 일반 앱에서 Ctrl+PrtSc는 전체 화면을, Ctrl+Alt+PrtSc는 선택한 영역을 클립보드로 복사합니다. Windows에서 해당 키를 원격 세션으로 보내야 합니다. 터미널에서는 PrtSc 조합을 무시합니다.
 
 > mstsc는 기본값이 **전체 화면일 때만** Win 키, Alt+Tab 같은 조합을 원격으로 보냅니다. 창 모드에서는 이 키들을 Windows가 가져갑니다.

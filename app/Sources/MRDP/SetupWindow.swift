@@ -189,13 +189,14 @@ private struct Header: View {
                 .resizable()
                 .frame(width: 72, height: 72)
                 .accessibilityLabel("M_RDP")
-                .overlay(alignment: .bottomLeading) {
+                .overlay(alignment: .bottomTrailing) {
                     Image(systemName: icon)
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 26, height: 26)
                         .background(Color(red: 0.12, green: 0.42, blue: 0.83), in: Circle())
                         .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
+                        .offset(x: 6, y: 3)
                         .accessibilityHidden(true)
                 }
             VStack(spacing: 4) {
