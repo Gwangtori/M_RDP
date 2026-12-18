@@ -19,6 +19,7 @@ final class ServerController {
     var onStateChange: ((State) -> Void)?
 
     private let capturer = ScreenCapturer()
+    private let lid = LidWatcher()
     private let cursor = CursorWatcher()
     private var systemSleepAssertion: IOPMAssertionID = 0
     private var displaySleepAssertion: IOPMAssertionID = 0
@@ -236,6 +237,7 @@ final class ServerController {
             state = .listening
             installObservers()
             applyPowerSettings()
+            lid.start()
         } else {
             state = .error("서버를 시작하지 못했습니다. 로그를 확인하세요.")
         }
@@ -243,6 +245,7 @@ final class ServerController {
 
     func stop() {
         removeObservers()
+        lid.stop()
         mrdp_stop()
         capturer.stopWatching()
         cursor.stop()

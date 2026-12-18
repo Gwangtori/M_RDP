@@ -130,7 +130,7 @@ impl GraphicsPipelineHandler for DesktopHandler {
     fn on_frame_ack(&mut self, id: u32, depth: u32, decoded: u32) {
         self.ack.send_replace((depth != u32::MAX).then_some(id));
         if self.last.is_none_or(|at| at.elapsed().as_secs() >= 5) {
-            tracing::info!(id, depth, decoded, "RDPGFX client acknowledged");
+            tracing::debug!(id, depth, decoded, "RDPGFX client acknowledged");
             self.last = Some(std::time::Instant::now());
         }
     }

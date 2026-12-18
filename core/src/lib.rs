@@ -267,11 +267,56 @@ unsafe fn cstr(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+/// 로그 파일이 5MB를 넘으면 mrdp.log.1로 넘기고 새로 쓴다 (최대 약 10MB).
+/// 앱은 며칠씩 켜져 있으므로 시작할 때만이 아니라 쓰는 도중에도 확인한다.
+struct RotatingLog {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    size: u64,
+}
+
+impl RotatingLog {
+    const LIMIT: u64 = 5 * 1024 * 1024;
+
+    fn open(path: std::path::PathBuf) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut log = Self { path, file, size };
+        if log.size >= Self::LIMIT {
+            log.rotate()?;
+        }
+        Ok(log)
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let old = self.path.with_extension("log.1");
+        let _ = std::fs::rename(&self.path, old);
+        self.file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        self.size = 0;
+        Ok(())
+    }
+}
+
+impl std::io::Write for RotatingLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.size >= Self::LIMIT {
+            let _ = self.rotate();
+        }
+        let n = self.file.write(buf)?;
+        self.size += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 fn init_logging(data_dir: &std::path::Path) {
     LOG_INIT.get_or_init(|| {
         use tracing_subscriber::EnvFilter;
         let filter = EnvFilter::try_from_env("MRDP_LOG").unwrap_or_else(|_| EnvFilter::new("info,ironrdp_server::encoder=error"));
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("mrdp.log"));
+        let file = RotatingLog::open(data_dir.join("mrdp.log"));
         match file {
             Ok(f) => {
                 let _ = tracing_subscriber::fmt()
@@ -703,4 +748,31 @@ pub unsafe extern "C" fn mrdp_log(message: *const c_char) {
     // SAFETY: 위 문서 참고
     let m = unsafe { cstr(message) };
     tracing::info!(target: "app", "{m}");
+}
+
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write as _;
+
+    #[test]
+    fn log_rotates_past_limit() {
+        let dir = std::env::temp_dir().join(format!("mrdp-logtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mrdp.log");
+        let mut log = super::RotatingLog::open(path.clone()).unwrap();
+        let line = vec![b'x'; 1024 * 1024];
+        for _ in 0..7 {
+            log.write_all(&line).unwrap();
+        }
+        let cur = std::fs::metadata(&path).unwrap().len();
+        let old = std::fs::metadata(dir.join("mrdp.log.1")).unwrap().len();
+        assert!(cur <= 5 * 1024 * 1024 && old >= 5 * 1024 * 1024, "cur={cur} old={old}");
+        // 다시 열어도 크기를 이어서 센다
+        drop(log);
+        let reopened = super::RotatingLog::open(path).unwrap();
+        assert_eq!(reopened.size, cur);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

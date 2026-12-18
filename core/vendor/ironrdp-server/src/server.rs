@@ -72,7 +72,7 @@ impl SendStats {
 
     fn maybe_log(&mut self) {
         let secs = self.since.elapsed().as_secs_f64();
-        if secs < 5.0 {
+        if secs < 60.0 {
             return;
         }
         let n = f64::from(self.frames.max(1));
@@ -1533,7 +1533,7 @@ impl RdpServer {
                                 pacing.after_frame(encoder.frame_id).await;
                                 if encoder.sliding { slides += 1; }
                                 else if slides > 0 {
-                                    info!(slides, "RDPGFX horizontal frames");
+                                    debug!(slides, "RDPGFX horizontal frames");
                                     slides = 0;
                                 }
                                 continue;
@@ -1567,7 +1567,7 @@ impl RdpServer {
                                     } else {
                                         settle = None;
                                         if slides > 0 {
-                                            info!(slides, last_frame_id = encoder.frame_id, "horizontal ScrBlt frames");
+                                            debug!(slides, last_frame_id = encoder.frame_id, "horizontal ScrBlt frames");
                                             slides = 0;
                                         }
                                     }
@@ -2020,7 +2020,7 @@ impl RdpServer {
         self.autodetect_rtt.store(sample.avg_ms, Ordering::Relaxed);
         let report = ad.report()?;
         if sample.sample_count == 1 || matches!(pdu.response, rdp::autodetect::AutoDetectResponse::BandwidthMeasureResults { .. }) {
-            info!(?report, "RDP network measurement");
+            debug!(?report, "RDP network measurement");
         }
         Some(report)
     }

@@ -84,7 +84,7 @@ impl AutoDetectManager {
                 };
                 let Ok(rate) = u32::try_from(u64::from(bytes) * 8 / u64::from(ms)) else { return false };
                 if rate == 0 { return false; }
-                tracing::info!(sent, local_ms, byte_count, time_delta_ms, rate, "RDP bandwidth sample");
+                tracing::debug!(sent, local_ms, byte_count, time_delta_ms, rate, "RDP bandwidth sample");
                 self.bandwidth = Some((rate, Instant::now()));
             }
             AutoDetectResponse::NetworkCharacteristicsSync { sequence_number, bandwidth_kbps, rtt_ms } => {
