@@ -11,12 +11,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updater = Updater()
     private lazy var panel = StatusPanelController(model: model)
 
+    private var ownsInstance = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 다른 M_RDP가 떠 있으면 메뉴바 아이콘을 만들기 전에 정리한다.
         if ProcessInfo.processInfo.environment["MRDP_SNAPSHOT"] == nil, !SingleInstance.claim() {
             NSApp.terminate(nil)
             return
         }
+        ownsInstance = true
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
@@ -36,6 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Permissions.migrateStaleEntriesOnce()
 
         if Account.isConfigured { server.start() }
+        // 서버가 로그를 연 뒤에 해야 결과가 로그에 남는다.
+        LidSleep.restoreAtLaunch()
         LoginItem.sync()
         updater.startAutomaticChecks()
         // 권한이나 계정이 없으면 안내 창을 띄운다. 시스템 권한 대화상자는 사용자가 "허용…"을 누를 때만 뜬다.
@@ -46,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         server.stop()
+        // 먼저 떠 있던 M_RDP에 자리를 넘기고 꺼지는 경우에는 건드리지 않는다.
+        if ownsInstance { LidSleep.releaseAtQuit() }
     }
 
     private func updateIcon() {
@@ -129,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onLidSleep = { [weak self] on in
             Task { @MainActor in
                 let result = await LidSleep.set(on)
+                if case .done = result { LidSleep.wanted = on }
                 if case .failed(let why) = result { ServerController.log("덮어도 잠자기 안 함 설정 실패: \(why)") }
                 // 취소·실패하면 토글을 실제 상태로 되돌린다.
                 self?.model.lidSleepDisabled = LidSleep.isDisabled

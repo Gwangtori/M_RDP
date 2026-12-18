@@ -282,8 +282,8 @@ struct StatusPanelView: View {
                 rowDivider
                 ToggleRow(icon: "laptopcomputer", tint: .purple, title: "덮어도 잠자기 안 함",
                           detail: model.lidSleepDisabled
-                            ? "덮어도 켜져 있음. 가방에 넣으면 뜨거워질 수 있어요"
-                            : "켜고 끌 때 Mac 암호를 묻습니다",
+                            ? "덮어도 켜져 있음. 앱을 끄면 풀립니다"
+                            : "처음 한 번 Mac 암호를 묻습니다",
                           isOn: Binding(get: { model.lidSleepDisabled }, set: { model.onLidSleep($0) }))
                 rowDivider
                 ToggleRow(icon: "sun.max", tint: .orange, title: "화면 항상 켜 두기",
