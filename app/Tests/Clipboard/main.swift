@@ -58,6 +58,13 @@ enum ServerController {
         sync.setFromRemote(text)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
         precondition(sent.count == 3 && pb.string(forType: .string) == text)
+        // 상대가 같은 글자를 돌려보내면 클립보드를 다시 쓰지 않는다. 다른 글자는 쓴다.
+        let echoCount = pb.changeCount
+        for _ in 0..<5 { sync.setFromRemote(text) }
+        precondition(pb.changeCount == echoCount, "same text rewrote the pasteboard")
+        sync.setFromRemote(text + "!")
+        precondition(pb.changeCount != echoCount && pb.string(forType: .string) == text + "!")
+        sync.setFromRemote(text)
         // The VM clipboard bridge can update the board before the next poll.
         pb.clearContents()
         pb.setData(png, forType: .png)

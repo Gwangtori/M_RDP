@@ -23,6 +23,7 @@ final class ServerController {
     private let cursor = CursorWatcher()
     private var systemSleepAssertion: IOPMAssertionID = 0
     private var displaySleepAssertion: IOPMAssertionID = 0
+    private var userActivityAssertion: IOPMAssertionID = 0
     private var observers: [NSObjectProtocol] = []
 
     let port: UInt16 = 3389
@@ -237,6 +238,10 @@ final class ServerController {
             state = .listening
             installObservers()
             applyPowerSettings()
+            // 접속 중에 덮개를 닫으면 가상 화면도 꺼진 채로 생길 수 있다.
+            lid.onCreate = { [weak self] in
+                if self?.state == .connected { self?.wakeDisplay() }
+            }
             lid.start()
         } else {
             state = .error("서버를 시작하지 못했습니다. 로그를 확인하세요.")
@@ -324,6 +329,7 @@ final class ServerController {
             Self.sequencer.localGuest = Self.localGuest
             mrdp_set_guest_ctrl(Self.localGuest)
             sendFrontmostApp()
+            wakeDisplay()
             // Windows 창에 맞는 Mac 해상도로 바꾼 뒤 캡처를 시작한다 (1:1로 보내 선명하게).
             var mw: UInt32 = 0, mh: UInt32 = 0
             mrdp_wanted_mode(&mw, &mh)
@@ -438,6 +444,32 @@ final class ServerController {
     private func preventSystemSleep(_ on: Bool) {
         setAssertion(&systemSleepAssertion, on: on, type: kIOPMAssertionTypePreventUserIdleSystemSleep,
                      reason: "M_RDP 원격 접속 대기 중")
+    }
+
+    /// 꺼진 화면을 깨운다. 잠자기 방지는 켜진 화면이 꺼지지 않게만 하고, 꺼진 화면은 켜지 않는다.
+    /// 화면이 꺼져 있으면 (덮개를 닫아 만든 가상 화면도) 캡처가 한 장도 오지 않는다.
+    private func wakeDisplay(attempt: Int = 1) {
+        let asleep = Self.displayAsleep
+        if attempt > 1 && !asleep {
+            Self.log("화면 깨움: 성공")
+            return
+        }
+        guard attempt <= 5 else {
+            Self.log("화면 깨움: 실패 (화면이 계속 꺼져 있음)")
+            return
+        }
+        let rc = IOPMAssertionDeclareUserActivity("M_RDP 원격 접속" as CFString, kIOPMUserActiveRemote,
+                                                  &userActivityAssertion)
+        guard asleep || rc != kIOReturnSuccess else { return }
+        if attempt == 1 { Self.log("화면이 꺼져 있어 깨움 (결과 \(rc), 덮개 \(LidWatcher.lidClosed ? "닫힘" : "열림"))") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.state == .connected else { return }
+            self.wakeDisplay(attempt: attempt + 1)
+        }
+    }
+
+    private static var displayAsleep: Bool {
+        LidWatcher.activeDisplays().isEmpty || CGDisplayIsAsleep(CGMainDisplayID()) != 0
     }
 
     private func preventDisplaySleep(_ on: Bool) {

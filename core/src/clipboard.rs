@@ -1,4 +1,5 @@
 //! Bidirectional Unicode text and screenshot transfer over CLIPRDR.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
@@ -216,6 +217,11 @@ pub struct Backend {
     pending_at: Option<std::time::Instant>,
     deferred: Option<(ClipboardFormatId, u64)>,
     alternatives: std::collections::VecDeque<ClipboardFormatId>,
+    /// 늦춰 둔 요청: (보낼 시각, 실제로 보냈는지). 바로 보냈으면 None.
+    delayed: Option<(std::time::Instant, Arc<AtomicBool>)>,
+    /// 마지막 응답의 (형식+내용) 해시와 받은 시각, 같은 응답이 이어진 횟수
+    last_reply: Option<(u64, std::time::Instant)>,
+    repeats: u32,
 }
 
 impl_as_any!(Backend);
@@ -223,14 +229,64 @@ impl_as_any!(Backend);
 /// 붙여넣기 요청에 이 시간 안에 응답이 없으면 버린다. 큰 그림도 보통 몇 초 안에 온다.
 const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// 응답 뒤 이 시간 안에 온 복사 알림만 "반복"으로 본다. 사람이 다시 복사한 것은 늦추지 않는다.
+const REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// 받은 내용을 다시 "새로 복사됨"으로 알리는 클라이언트가 있다. 매번 바로 요청하면 같은 내용을
+/// 초당 열 번 넘게 끝없이 주고받으므로, 같은 응답이 이어지면 요청 간격을 1초까지 늘린다.
+fn repeat_delay(repeats: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(match repeats {
+        0 | 1 => 0,
+        n => (250u64 << (n - 2).min(2)).min(1000),
+    })
+}
+
+fn reply_hash(format: ClipboardFormatId, data: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format.value().hash(&mut h);
+    data.hash(&mut h);
+    h.finish()
+}
+
 /// 붙여넣기를 요청하고 보낸 시각을 남긴다. (hub 잠금을 쥔 채로 부르므로 &mut self 메서드 대신 매크로)
 macro_rules! request_paste {
-    ($self:ident, $i:expr, $format:expr, $epoch:expr) => {{
-        let format = $format;
-        $self.pending = Some((format, $epoch));
-        $self.pending_at = Some(std::time::Instant::now());
-        ClipboardHub::send($i, ClipboardMessage::SendInitiatePaste(format));
+    ($self:ident, $i:expr, $format:expr, $epoch:expr) => {
+        request_paste!($self, $i, $format, $epoch, std::time::Duration::ZERO)
+    };
+    ($self:ident, $i:expr, $format:expr, $epoch:expr, $delay:expr) => {{
+        let (format, epoch, delay) = ($format, $epoch, $delay);
+        let now = std::time::Instant::now();
+        $self.pending = Some((format, epoch));
+        $self.pending_at = Some(now + delay);
+        $self.delayed = None;
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) if !delay.is_zero() => {
+                let sent = Arc::new(AtomicBool::new(false));
+                $self.delayed = Some((now + delay, Arc::clone(&sent)));
+                let hub = Arc::downgrade(&$self.hub.0);
+                let session = Arc::downgrade(&$i.session);
+                rt.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let Some(hub) = hub.upgrade() else { return };
+                    let i = hub.lock();
+                    // 그사이 새 복사가 있었거나 접속이 바뀌었으면 보내지 않는다.
+                    if i.enabled && i.epoch == epoch && session.upgrade().is_some() {
+                        sent.store(true, Ordering::Release);
+                        ClipboardHub::send(&i, ClipboardMessage::SendInitiatePaste(format));
+                    }
+                });
+            }
+            _ => ClipboardHub::send($i, ClipboardMessage::SendInitiatePaste(format)),
+        }
     }};
+}
+
+impl Backend {
+    /// 늦춰 두고 아직 보내지 않은 요청이 있으면 그 예정 시각
+    fn unsent(&self) -> Option<std::time::Instant> {
+        self.delayed.as_ref().filter(|(_, sent)| !sent.load(Ordering::Acquire)).map(|(due, _)| *due)
+    }
 }
 
 // Debug 구현을 위한 얇은 감싸개
@@ -335,12 +391,26 @@ impl CliprdrBackend for Backend {
             self.pending = None;
             self.deferred = None;
         }
+        let now = std::time::Instant::now();
+        let mut delay = None;
         if self.pending.is_some() {
-            self.deferred = want.map(|f| (f, i.epoch));
-            return;
+            if let Some(due) = self.unsent() {
+                // 아직 보내지 않은 요청은 새 것으로 바꾼다. 예정 시각은 그대로 둬서,
+                // 알림이 계속 와도 요청이 끝없이 밀리지 않게 한다.
+                self.pending = None;
+                self.delayed = None;
+                delay = Some(due.saturating_duration_since(now));
+            } else {
+                self.deferred = want.map(|f| (f, i.epoch));
+                return;
+            }
+        }
+        if self.last_reply.is_some_and(|(_, at)| now.duration_since(at) > REPEAT_WINDOW) {
+            self.repeats = 0;
         }
         if let Some(f) = want {
-            request_paste!(self, &i, f, i.epoch);
+            let delay = delay.unwrap_or_else(|| repeat_delay(self.repeats));
+            request_paste!(self, &i, f, i.epoch, delay);
         }
     }
 
@@ -360,6 +430,8 @@ impl CliprdrBackend for Backend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        // 아직 보내지도 않은 요청의 답일 수는 없다.
+        if self.unsent().is_some() { return; }
         let Some((format, epoch)) = self.pending.take() else { return };
         let i = self.hub.0.lock();
         if let Some((next, generation)) = self.deferred.take() {
@@ -369,8 +441,19 @@ impl CliprdrBackend for Backend {
             return;
         }
         if !i.enabled || epoch != i.epoch { return; }
-        info!(format = format.value(), bytes = response.data().len(), failed = response.is_error(),
-              "clipboard: Windows 응답");
+        let hash = reply_hash(format, response.data());
+        self.repeats = match self.last_reply {
+            Some((last, _)) if last == hash => self.repeats.saturating_add(1),
+            _ => 0,
+        };
+        self.last_reply = Some((hash, std::time::Instant::now()));
+        // 반복되는 동안에는 로그도 남기지 않는다.
+        if self.repeats < 2 {
+            info!(format = format.value(), bytes = response.data().len(), failed = response.is_error(),
+                  "clipboard: Windows 응답");
+        } else if self.repeats == 2 {
+            info!("clipboard: 같은 내용이 되풀이됨, 요청 간격을 늘림");
+        }
         if response.is_error() || response.data().is_empty()
             || (format != ClipboardFormatId::CF_UNICODETEXT && !plausible_image(response.data())) {
             if let Some(next) = self.alternatives.pop_front() {
@@ -428,6 +511,9 @@ impl CliprdrBackendFactory for Factory {
             pending_at: None,
             deferred: None,
             alternatives: Default::default(),
+            delayed: None,
+            last_reply: None,
+            repeats: 0,
         })
     }
 }
@@ -689,5 +775,77 @@ mod tests {
         backend.pending_at = Some(std::time::Instant::now() - PENDING_TIMEOUT);
         backend.on_remote_copy(&text);
         assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_)))));
+    }
+
+    /// 받은 글자를 매번 "새로 복사됨"으로 다시 알리는 클라이언트 (2026-12-24 실제 접속에서 확인)
+    #[tokio::test]
+    async fn echoing_client_is_slowed_down_but_new_text_still_arrives() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let out = got.clone();
+        let mut factory = Factory { hub: hub.clone(),
+            sink: Arc::new(move |s, _| out.lock().unwrap().push(s)), image_sink: None };
+        factory.set_sender(tx);
+        let mut b = factory.build_cliprdr_backend();
+        b.on_ready();
+        while rx.try_recv().is_ok() {}
+        let text = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+        let mut requests = 0;
+        let start = tokio::time::Instant::now();
+        b.on_remote_copy(&text);
+        while start.elapsed() < std::time::Duration::from_secs(4) {
+            if matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_)))) {
+                requests += 1;
+                b.on_format_data_response(OwnedFormatDataResponse::new_unicode_string("same"));
+                b.on_remote_copy(&text);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!((5..=9).contains(&requests), "4초에 {requests}번 요청");
+
+        // 늦춰진 동안 알림이 더 자주 와도 요청은 밀리지 않고, 새 내용은 1초 안에 도착한다.
+        let changed = tokio::time::Instant::now();
+        while !matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_)))) {
+            b.on_remote_copy(&text);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(changed.elapsed() < std::time::Duration::from_millis(1200), "요청이 밀림");
+        }
+        b.on_format_data_response(OwnedFormatDataResponse::new_unicode_string("new"));
+        assert_eq!(got.lock().unwrap().last().map(String::as_str), Some("new"));
+        // 내용이 바뀌었으니 다음 요청은 다시 바로 나간다.
+        b.on_remote_copy(&text);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn mac_copy_during_delay_does_not_block_later_copies() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}), image_sink: None };
+        factory.set_sender(tx);
+        let mut b = factory.build_cliprdr_backend();
+        b.on_ready();
+        let text = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+        for _ in 0..3 {
+            b.on_remote_copy(&text);
+            b.on_format_data_response(OwnedFormatDataResponse::new_unicode_string("same"));
+        }
+        b.on_remote_copy(&text); // 늦춰짐
+        hub.set_local_text("mac".into());
+        while rx.try_recv().is_ok() {}
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let paste = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<ServerEvent>| {
+            let mut n = 0;
+            while let Ok(e) = rx.try_recv() {
+                if matches!(e, ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_))) { n += 1; }
+            }
+            n
+        };
+        assert_eq!(paste(&mut rx), 0, "Mac에서 새로 복사했으면 옛 요청은 보내지 않음");
+        assert_eq!(hub.lock().local_text.as_deref(), Some("mac"));
+        b.on_remote_copy(&text);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(paste(&mut rx), 1);
     }
 }

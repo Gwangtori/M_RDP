@@ -189,6 +189,11 @@ final class ClipboardSync {
         incoming = nil
         finishInput(false)
         guard timer != nil, text.utf8.count <= maxLength else { return }
+        // Mac에서 복사한 글자를 상대가 그대로 돌려보내는 경우가 있다. 이미 같은 글자면 다시 쓰지 않는다
+        // (다시 쓰면 붙여넣는 순간 비어 있을 수 있고, 서식도 사라진다).
+        let types = pb.types ?? []
+        if !types.contains(.fileURL), !types.contains(.png), !types.contains(.tiff),
+           pb.string(forType: .string) == text { return }
         let item = NSPasteboardItem()
         guard item.setString(text, forType: .string) else { return }
         write(item)

@@ -89,6 +89,13 @@ fn test_cursor() -> Cursor {
     Cursor { width: 16, height: 16, hot_x: 0, hot_y: 0, bgra }
 }
 
+thread_local! {
+    /// 이 스레드에서 다음에 띄우는 서버에 붙일 클립보드
+    static CLIPBOARD: std::cell::Cell<Option<Arc<mrdp_core::clipboard::ClipboardHub>>> = const { std::cell::Cell::new(None) };
+    /// 이 스레드에서 다음에 접속하는 클라이언트의 클립보드
+    static CLIENT_CLIP: std::cell::Cell<Option<Arc<Mutex<ClientClip>>>> = const { std::cell::Cell::new(None) };
+}
+
 fn start_server(port: u16, recorder: Recorder) {
     start_with_frame(port, recorder, test_frame(), true);
 }
@@ -116,6 +123,10 @@ fn start_with_store(port: u16, recorder: impl RdpServerInputHandler + 'static, f
         .with_test_writer()
         .try_init();
     let dir = std::env::temp_dir().join(format!("mrdp-selftest-{port}"));
+    let clip_hub = CLIPBOARD.take();
+    let clip = move || clip_hub.map(|hub| Box::new(mrdp_core::clipboard::Factory {
+        hub, sink: Arc::new(|_, _| {}), image_sink: Some(Arc::new(|_, _| {})),
+    }) as Box<dyn ironrdp_server::CliprdrServerFactory>);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         rt.block_on(async move {
@@ -147,6 +158,7 @@ fn start_with_store(port: u16, recorder: impl RdpServerInputHandler + 'static, f
                 .with_display_handler(Display { store, session, send_cursor_shape: true })
                 .with_honor_client_desktop_size(true)
                 .with_bitmap_codecs(mrdp_core::server_codecs())
+                .with_cliprdr_factory(clip())
                 .build();
             server.set_credentials(Some(Credentials {
                 username: USER.into(),
@@ -231,6 +243,9 @@ fn connect_config(port: u16, config: connector::Config) -> anyhow::Result<(Conne
     let client_addr = tcp.local_addr()?;
     let mut framed = ironrdp_blocking::Framed::new(tcp);
     let mut connector = connector::ClientConnector::new(config, client_addr);
+    if let Some(state) = CLIENT_CLIP.take() {
+        connector.attach_static_channel(ironrdp_cliprdr::CliprdrClient::new(Box::new(ClientClipBackend(state))));
+    }
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector)?;
     let stream = framed.into_inner_no_leftover();
 
@@ -1528,4 +1543,124 @@ fn rapid_guest_shortcuts_over_fastpath() {
     let got = EVENTS.lock().unwrap().clone();
     assert_eq!(got.len(), expected.len());
     assert_eq!(got, expected);
+}
+
+#[derive(Debug, Default)]
+struct ClientClip {
+    wants_list: bool,
+    offered: bool,
+    data: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct ClientClipBackend(Arc<Mutex<ClientClip>>);
+ironrdp_core::impl_as_any!(ClientClipBackend);
+
+mod clip_backend {
+    use ironrdp_cliprdr::{backend::CliprdrBackend, pdu::*};
+    impl CliprdrBackend for super::ClientClipBackend {
+        fn temporary_directory(&self) -> &str { "" }
+        fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags { ClipboardGeneralCapabilityFlags::empty() }
+        fn on_ready(&mut self) {}
+        fn on_request_format_list(&mut self) { self.0.lock().unwrap().wants_list = true; }
+        fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+        fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
+            self.0.lock().unwrap().offered |= formats.iter().any(|f| f.id() == ClipboardFormatId::CF_DIB);
+        }
+        fn on_format_data_request(&mut self, _: FormatDataRequest) {}
+        fn on_format_data_response(&mut self, r: FormatDataResponse<'_>) {
+            self.0.lock().unwrap().data = Some(r.data().to_vec());
+        }
+        fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
+        fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+        fn on_lock(&mut self, _: LockDataId) {}
+        fn on_unlock(&mut self, _: LockDataId) {}
+    }
+}
+
+/// 25MB 그림을 붙여넣는 동안에도 화면이 계속 와야 한다 (2026-12-24: 4~5초씩 멈춤).
+#[test]
+fn screen_keeps_updating_while_large_image_is_pasted() {
+    use ironrdp_cliprdr::{pdu::ClipboardFormatId, CliprdrClient};
+    let hub = mrdp_core::clipboard::ClipboardHub::new(true);
+    let dib: Vec<u8> = (0..25_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    hub.set_local(None, Some(dib.clone()));
+    let port = free_port();
+    let rec = Recorder {
+        mapper: Arc::new(Mutex::new(KeyMapper::new(Config::default()))),
+        actions: Arc::new(Mutex::new(Vec::new())),
+    };
+    let store = Arc::new(FrameStore::default());
+    CLIPBOARD.set(Some(hub));
+    start_with_store(port, rec, test_frame(), false, DesktopSize { width: W, height: H }, Arc::clone(&store));
+    let clip = Arc::new(Mutex::new(ClientClip::default()));
+    CLIENT_CLIP.set(Some(Arc::clone(&clip)));
+    let (mut result, mut framed) = connect(port, USER, PASS, PLAIN_BITMAP).expect("접속 실패");
+    let mut st = ActiveStageBuilder {
+        static_channels: std::mem::take(&mut result.static_channels),
+        user_channel_id: result.user_channel_id,
+        io_channel_id: result.io_channel_id,
+        message_channel_id: result.message_channel_id,
+        share_id: result.share_id,
+        compression_type: result.compression_type,
+        enable_server_pointer: result.enable_server_pointer,
+        pointer_software_rendering: result.pointer_software_rendering,
+    }.build();
+    let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+    // 30ms마다 화면이 바뀐다.
+    let feeding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let on = Arc::clone(&feeding);
+    let feeder = std::thread::spawn(move || {
+        let mut n = 0u8;
+        while on.load(std::sync::atomic::Ordering::Relaxed) {
+            n = n.wrapping_add(16);
+            let mut f = test_frame();
+            f.data = Bytes::from(vec![n; f.data.len()]);
+            store.push_frame(f);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+
+    let (mut asked, mut clip_bytes, mut updates, mut frames_at_start) = (false, 0usize, 0usize, 0usize);
+    let mut longest_gap = 0usize;
+    let mut last_update_at = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while clip.lock().unwrap().data.is_none() {
+        assert!(Instant::now() < deadline, "그림이 다 오지 않음: {clip_bytes}바이트");
+        let (action, payload) = framed.read_pdu().expect("read");
+        if asked && action == ironrdp::pdu::Action::X224 && payload.len() > 1000 {
+            if clip_bytes == 0 { frames_at_start = updates; last_update_at = 0; }
+            clip_bytes += payload.len();
+            // 약 40MB/s로 읽어 실제 네트워크처럼 보내는 쪽이 기다리게 한다.
+            if clip_bytes % (400 * 1024) < payload.len() { std::thread::sleep(Duration::from_millis(10)); }
+        }
+        for out in st.process(&mut image, action, &payload).expect("process") {
+            match out {
+                ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).unwrap(),
+                ActiveStageOutput::GraphicsUpdate(_) => {
+                    updates += 1;
+                    longest_gap = longest_gap.max(clip_bytes - last_update_at);
+                    last_update_at = clip_bytes;
+                }
+                _ => {}
+            }
+        }
+        let (list, paste) = {
+            let mut c = clip.lock().unwrap();
+            (std::mem::take(&mut c.wants_list), c.offered && !asked)
+        };
+        if list || paste {
+            let c = st.get_svc_processor_mut::<CliprdrClient>().unwrap();
+            let msgs = if list { c.initiate_copy(&[]) } else { asked = true; c.initiate_paste(ClipboardFormatId::CF_DIB) }.unwrap();
+            let bytes = st.process_svc_processor_messages(msgs).unwrap();
+            framed.write_all(&bytes).unwrap();
+        }
+        framed.get_inner_mut().0.flush().unwrap();
+    }
+    feeding.store(false, std::sync::atomic::Ordering::Relaxed);
+    feeder.join().unwrap();
+    let during = updates - frames_at_start;
+    eprintln!("붙여넣는 동안 화면 갱신 {during}번, 가장 긴 공백 {longest_gap}바이트");
+    assert!(clip.lock().unwrap().data.as_deref() == Some(&dib[..]), "받은 그림이 다름");
+    assert!(during >= 5 && longest_gap < 8_000_000, "붙여넣는 동안 화면이 멈춤: {during}번, 공백 {longest_gap}");
 }

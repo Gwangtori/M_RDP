@@ -10,6 +10,7 @@ mod macros;
 pub mod autodetect;
 mod builder;
 mod capabilities;
+mod clip_queue;
 mod clipboard;
 mod display;
 mod echo;

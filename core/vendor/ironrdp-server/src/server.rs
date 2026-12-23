@@ -515,6 +515,8 @@ pub struct RdpServer {
     /// SuppressOutput with a rect). The display loop then drops the encoder's
     /// diff framebuffer so the next frame is sent whole.
     refresh_requested: Arc<tokio::sync::Notify>,
+    /// M_RDP patch: 클립보드 채널로 나갈 데이터 (화면과 번갈아 조각내 보냄)
+    clip_queue: Arc<crate::clip_queue::ClipQueue>,
     bitmap_only: bool,
 
     /// Latest NetworkAutoDetect round-trip time in milliseconds, or `u32::MAX`
@@ -610,6 +612,7 @@ impl RdpServer {
             connection_handler,
             display_suppressed: display_suppressed.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             refresh_requested: Arc::new(tokio::sync::Notify::new()),
+            clip_queue: Default::default(),
             bitmap_only: false,
             autodetect_rtt: {
                 // Reset to the sentinel: an injected handle must not expose a stale value before the first measurement.
@@ -727,6 +730,7 @@ impl RdpServer {
     }
 
     fn attach_channels(&mut self, acceptor: &mut Acceptor) {
+        self.clip_queue.clear();
         if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
             let backend = cliprdr_factory.build_cliprdr_backend();
 
@@ -1273,7 +1277,7 @@ impl RdpServer {
                         .get_channel_id_by_type::<CliprdrServer>()
                         .context("SVC channel not found")?;
                     let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)?;
-                    writer.write_all(&data).await?;
+                    self.clip_queue.push(data);
                 }
                 ServerEvent::Echo(msg) => match msg {
                     EchoServerMessage::SendRequest { payload } => {
@@ -1351,6 +1355,8 @@ impl RdpServer {
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();
         let mut event_writer = writer.clone();
+        let mut clip_writer = writer.clone();
+        let clip_queue = Arc::clone(&self.clip_queue);
         let ev_receiver = Arc::clone(&self.ev_receiver);
         let refresh_requested = Arc::clone(&self.refresh_requested);
         #[cfg(feature = "egfx")]
@@ -1442,6 +1448,8 @@ impl RdpServer {
                         }
                     } => {
                         next_refresh = None;
+                        #[cfg(feature = "egfx")]
+                        output.finish_startup();
                         retries += 1;
                         redraw = true;
                         info!(retries, "startup full redraw");
@@ -1481,6 +1489,7 @@ impl RdpServer {
                                 if gfx.is_ready() && encoder.is_full_frame(b) && !repairing {
                                     let (id, mapped) = output.bind(&mut gfx, b.width.get(), b.height.get(), redraw)?;
                                     if mapped {
+                                        info!(id, redraw, "RDPGFX 화면 연결");
                                         encoder.reset_framebuffer();
                                         encoder.scrblt = true;
                                         settle = None;
@@ -1639,7 +1648,17 @@ impl RdpServer {
             }
         };
 
+        let dispatch_clipboard = async move {
+            loop {
+                let piece = clip_queue.next().await;
+                if let Err(e) = clip_writer.write_all(&piece).await { break Err(e.into()); }
+                clip_queue.advance(piece.len());
+                task::yield_now().await;
+            }
+        };
+
         let state = tokio::select!(
+            state = dispatch_clipboard => state,
             state = dispatch_pdu => state,
             state = dispatch_display => state,
             state = dispatch_events => state,
@@ -2057,10 +2076,15 @@ impl RdpServer {
                     return Ok(false);
                 }
 
+                let clipboard = self.get_channel_id_by_type::<CliprdrServer>() == Some(data.channel_id);
                 if let Some(svc) = self.static_channels.get_by_channel_id_mut(data.channel_id) {
                     let response_pdus = svc.process(&data.user_data)?;
                     let response = server_encode_svc_messages(response_pdus, data.channel_id, user_channel_id)?;
-                    writer.write_all(&response).await?;
+                    if clipboard {
+                        self.clip_queue.push(response);
+                    } else {
+                        writer.write_all(&response).await?;
+                    }
                 } else {
                     warn!(channel_id = data.channel_id, "Unexpected channel received: ID",);
                 }

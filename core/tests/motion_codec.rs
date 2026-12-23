@@ -394,11 +394,14 @@ fn gfx_rebinds_once_and_recreates_surface_on_restore() {
     gfx.process(3, &ironrdp_core::encode_vec(&caps).unwrap()).unwrap();
     let mut output = encoder::desktop::Output::default();
     let mut prev = None;
-    for redraw in [false,true,true] {
+    // 시작 직후 클라이언트의 새로고침(두 번째)은 예약된 다시 연결을 취소하지 않는다.
+    // 예약된 다시 연결(세 번째)을 마친 뒤에는 더 예약하지 않는다.
+    for (n, redraw) in [false,true,true,true].into_iter().enumerate() {
+        if n == 2 { output.finish_startup(); }
         let (id, mapped) = output.bind(&mut gfx, 1733, 1074, redraw).unwrap();
         assert!(mapped);
         assert_ne!(Some(id), prev);
-        assert_eq!(output.take_retry(), prev.is_none());
+        assert_eq!(output.take_retry(), n < 2);
         assert!(!output.take_retry());
         assert_eq!(gfx.surface_ids().collect::<Vec<_>>(), [id]);
         let messages = gfx.drain_output();

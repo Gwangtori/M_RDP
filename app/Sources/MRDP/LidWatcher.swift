@@ -8,6 +8,8 @@ import IOKit
 final class LidWatcher {
     private let virtual = VirtualDisplay()
     private var timer: Timer?
+    /// 가상 화면을 만든 직후
+    var onCreate: (() -> Void)?
 
     /// 덮개를 열었을 때 내장 화면의 포인트 크기를 기억해 두고 가상 화면을 같은 크기로 만든다.
     private static var rememberedSize: (Int, Int) {
@@ -51,6 +53,7 @@ final class LidWatcher {
             let (w, h) = Self.rememberedSize
             if virtual.create(width: w, height: h) {
                 ServerController.log("덮개 닫힘: 가상 화면 만듦 \(w)x\(h)")
+                onCreate?()
             } else {
                 ServerController.log("덮개 닫힘: 가상 화면을 만들지 못함")
             }

@@ -189,9 +189,16 @@ pub(crate) fn wire(pdus: Vec<GfxPdu>, mut setup: Vec<DvcMessage>, channel:u32, s
 pub(crate) struct Output {
     surface: Option<u16>,
     retry_pending: bool,
+    /// 접속 직후의 다시 연결을 마쳤다. 그 전에 클라이언트가 새로고침을 요청해도
+    /// 예약된 다시 연결을 취소하지 않고 뒤로 미룬다 (취소하면 검은 화면이 남는다).
+    started: bool,
 }
 
 impl Output {
+    pub(crate) fn finish_startup(&mut self) {
+        if self.active() { self.started = true; }
+    }
+
     pub(crate) fn active(&self) -> bool { self.surface.is_some() }
 
     pub(crate) fn bind(&mut self, gfx: &mut ironrdp_egfx::server::GraphicsPipelineServer,
@@ -210,7 +217,7 @@ impl Output {
         let id = gfx.create_surface(width, height).context("desktop surface")?;
         ensure!(gfx.map_surface_to_output(id, 0, 0), "desktop mapping");
         self.surface = Some(id);
-        self.retry_pending = initial;
+        self.retry_pending = !self.started;
         tracing::info!(width, height, id, initial, "RDPGFX mapped lossless desktop");
         Ok((id, true))
     }
