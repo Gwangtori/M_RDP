@@ -18,11 +18,15 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var resampler: DesktopResampler?
     private var frames = 0
     private var watch: Timer?
+    private var arrival = CaptureWatch()
+    /// 캡처를 다시 시작해도 화면이 오지 않을 때. 가상 화면을 새로 만들었으면 true.
+    var onStalled: ((_ rebuild: Bool) -> Bool)?
 
     // Serialize start/stop on the main actor. A late callback from a previous
     // session must never clear the replacement stream or restart after logout.
     @MainActor func watchOutputSize() {
         watch?.invalidate()
+        arrival.reset()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkCapture() }
         }
@@ -37,7 +41,31 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if ProcessInfo.processInfo.systemUptime >= retryAfter { restart() }
         } else if let o = Self.outputSize(), let s = startedSize, o.width != s.0 || o.height != s.1 {
             restart()
+        } else if arrival.waiting {
+            checkArrival()
         }
+    }
+
+    /// 캡처가 시작됐다고 해도 화면이 오지 않을 수 있다. 첫 화면이 올 때까지 지켜본다.
+    @MainActor private func checkArrival() {
+        if queue.sync(execute: { frames > 0 }) {
+            let attempts = arrival.arrived()
+            if attempts > 0 { ServerController.log("화면이 다시 옴 (다시 시도 \(attempts)번)") }
+            return
+        }
+        guard let step = arrival.overdue(at: ProcessInfo.processInfo.systemUptime) else { return }
+        let rebuilt = onStalled?(step == .rebuild) ?? false
+        if arrival.shouldLog {
+            ServerController.log("캡처를 시작했는데 화면이 오지 않음: \(rebuilt ? "가상 화면과 " : "")캡처 다시 시작 (\(arrival.attempts)번째)")
+        }
+        restart()
+    }
+
+    /// 화면이 다 깨어남. 깨어나는 도중에 시작한 캡처에는 화면이 오지 않을 수 있어 새로 시작한다.
+    @MainActor func displayWoke() {
+        guard watch != nil, arrival.waiting || transitioning, !queue.sync(execute: { frames > 0 }) else { return }
+        ServerController.log("화면이 깨어나 캡처 다시 시작")
+        restart()
     }
 
     @MainActor func stopWatching() {
@@ -141,7 +169,9 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         cfg.colorSpaceName = CGColorSpace.sRGB
         // The core retains only the newest complete frame. Keep the capture
         // queue short so a slow writer does not replay an old transition.
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        // 120Hz 화면에서 1/60초를 달라고 하면 조금만 어긋나도 한 번을 건너뛰어 열 장에 한 장쯤 빠진다 (초당 57장).
+        // 조금 짧게 두면 두 번에 한 번씩 고르게 온다 (61장). 더 짧으면 120장이 와서 일만 늘어난다.
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 70)
         cfg.queueDepth = 3
         cfg.showsCursor = showsCursor
         cfg.capturesAudio = false
@@ -162,13 +192,15 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         guard ticket == revision, stream === s else { return }
         retryAfter = 0
+        arrival.began(at: ProcessInfo.processInfo.systemUptime)
         ServerController.log("화면 캡처 시작: \(out.width)x\(out.height), 자리 \(rect)")
     }
 
     @MainActor private func detach(_ s: SCStream) {
         stream = nil
+        arrival.ended()
         queue.sync {
-            if outputStream === s { outputStream = nil; resampler = nil }
+            if outputStream === s { outputStream = nil; resampler = nil; frames = 0 }
         }
     }
 
@@ -189,6 +221,16 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
               SCFrameStatus(rawValue: rawStatus) == .complete,
               let pixelBuffer = sampleBuffer.imageBuffer else { return }
 
+        // GPU로 줄이면 CPU가 원본을 읽지 않으므로 잠그지도, 결과를 복사하지도 않는다.
+        if let scaler = resampler, let output = scaler.render(pixelBuffer) {
+            count(output.pixels, scaler.width, scaler.height, scaler.width * 4)
+            mrdp_push_shared_frame(output.pixels.assumingMemoryBound(to: UInt8.self),
+                                   UInt32(scaler.width), UInt32(scaler.height), UInt32(scaler.width * 4),
+                                   Unmanaged.passRetained(output).toOpaque(), { owner in
+                if let owner { Unmanaged<SharedFrame>.fromOpaque(owner).release() }
+            }, output.changed, output.changed?.count ?? 0)
+            return
+        }
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
@@ -202,6 +244,12 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             h = scaler.height
             bpr = w * 4
         }
+        count(pixels, w, h, bpr)
+        mrdp_push_frame(pixels.assumingMemoryBound(to: UInt8.self), UInt32(w), UInt32(h), UInt32(bpr))
+    }
+
+    /// 화면이 검게 캡처되는지 나중에 알 수 있게 몇 장만 골라 기록한다.
+    private func count(_ pixels: UnsafeMutableRawPointer, _ w: Int, _ h: Int, _ bpr: Int) {
         frames += 1
         if frames == 1 || frames == 300 {
             let p = pixels.assumingMemoryBound(to: UInt8.self)
@@ -215,7 +263,6 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             ServerController.log("화면 프레임 \(frames)번째: \(w)x\(h), 밝은 점 \(lit * 100 / max(1, total))%")
         }
-        mrdp_push_frame(pixels.assumingMemoryBound(to: UInt8.self), UInt32(w), UInt32(h), UInt32(bpr))
     }
 
     // MARK: SCStreamDelegate

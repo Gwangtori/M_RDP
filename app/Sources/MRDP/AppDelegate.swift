@@ -123,6 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ServerController.fillHeight = on
             mrdp_set_fill_height(on)
         }
+        model.onSendVideo = { on in
+            ServerController.sendVideo = on
+            ServerController.log("움직이는 화면 H.264: \(on)")
+        }
         model.onMatchResolution = { [weak self] on in
             self?.server.setMatchResolution(on)
         }

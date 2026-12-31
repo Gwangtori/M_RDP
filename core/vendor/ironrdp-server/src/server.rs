@@ -45,6 +45,9 @@ use crate::gfx::{EgfxServerMessage, GfxServerFactory};
 use crate::handler::RdpServerInputHandler;
 use crate::{BitmapUpdate, SoundServerFactory, builder, capabilities};
 
+/// 그래픽 채널이 열리기를 기다리는 시간. 실제 기록에서 가장 늦은 것이 1.8초였다.
+const GRAPHICS_WAIT: Duration = Duration::from_secs(3);
+
 /// M_RDP patch: what the display loop sent over the last few seconds, logged so
 /// slowness can be told apart: encoding (CPU) vs. writing (network).
 pub(crate) struct SendStats {
@@ -54,7 +57,24 @@ pub(crate) struct SendStats {
     encode: Duration,
     write: Duration,
     slowest: Duration,
+    /// 클라이언트 응답을 기다린 시간
+    wait: Duration,
+    /// 전송 한도를 지키느라 쉰 시간
+    held: Duration,
     finish_next_frame: bool,
+    /// 크게 움직이는 동안만: H.264 장 수, 장 수, 앞 장부터 걸린 시간의 합, 크기의 합
+    videos: u32,
+    /// 가장 낮았던 H.264 비트율. 화질이 떨어졌는지 알 수 있다.
+    lowest: Option<i64>,
+    moving: u32,
+    moving_time: Duration,
+    moving_bytes: u64,
+    last: Option<std::time::Instant>,
+    /// 화면 전체의 전송 한도. 기록을 비워도 이어진다.
+    #[cfg(feature = "egfx")]
+    budget: crate::encoder::desktop::Budget,
+    #[cfg(feature = "egfx")]
+    cadence: crate::encoder::desktop::Cadence,
 }
 
 impl SendStats {
@@ -66,7 +86,19 @@ impl SendStats {
             encode: Duration::ZERO,
             write: Duration::ZERO,
             slowest: Duration::ZERO,
+            wait: Duration::ZERO,
+            held: Duration::ZERO,
             finish_next_frame: false,
+            videos: 0,
+            lowest: None,
+            moving: 0,
+            moving_time: Duration::ZERO,
+            moving_bytes: 0,
+            last: None,
+            #[cfg(feature = "egfx")]
+            budget: Default::default(),
+            #[cfg(feature = "egfx")]
+            cadence: Default::default(),
         }
     }
 
@@ -77,15 +109,32 @@ impl SendStats {
         }
         let n = f64::from(self.frames.max(1));
         info!(
-            "전송 통계: 초당 {:.1}장, 초당 {:.2}MB, 장당 {:.0}KB, 인코딩 평균 {:.0}ms, 네트워크 쓰기 평균 {:.0}ms, 가장 느린 장 {}ms",
+            "전송 통계: 초당 {:.1}장, 초당 {:.2}MB, 장당 {:.0}KB, 인코딩 평균 {:.0}ms, 네트워크 쓰기 평균 {:.0}ms, 응답 대기 평균 {:.0}ms, 한도 대기 평균 {:.0}ms, 가장 느린 장 {}ms",
             f64::from(self.frames) / secs,
             self.bytes as f64 / secs / 1_000_000.0,
             self.bytes as f64 / n / 1000.0,
             self.encode.as_secs_f64() * 1000.0 / n,
             self.write.as_secs_f64() * 1000.0 / n,
+            self.wait.as_secs_f64() * 1000.0 / n,
+            self.held.as_secs_f64() * 1000.0 / n,
             self.slowest.as_millis(),
         );
-        *self = Self { finish_next_frame: self.finish_next_frame, ..Self::new() };
+        if self.moving > 0 {
+            let n = f64::from(self.moving);
+            info!("크게 움직일 때: {}장, 초당 {:.1}장, 장당 {:.0}KB, H.264 {}장 (비트율 최저 {:.1}Mbps)", self.moving,
+                n / self.moving_time.as_secs_f64().max(0.001), self.moving_bytes as f64 / n / 1000.0, self.videos,
+                self.lowest.unwrap_or(0) as f64 / 1e6);
+        }
+        #[cfg(feature = "egfx")]
+        if let Some(line) = self.cadence.take() { info!("움직임 분석: {line}"); }
+        #[cfg(feature = "egfx")]
+        info!("1초 최고 전송량: {:.1}Mbps", self.budget.take_peak() as f64 * 8.0 / 1e6);
+        *self = Self {
+            finish_next_frame: self.finish_next_frame,
+            #[cfg(feature = "egfx")]
+            budget: std::mem::take(&mut self.budget),
+            ..Self::new()
+        };
     }
 }
 
@@ -490,7 +539,7 @@ pub struct RdpServer {
     #[cfg(feature = "egfx")]
     gfx_handle: Option<crate::gfx::GfxServerHandle>,
     #[cfg(feature = "egfx")]
-    desktop_ack: tokio::sync::watch::Sender<Option<u32>>,
+    desktop_ack: tokio::sync::watch::Sender<crate::encoder::desktop::Ack>,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: tokio::sync::watch::Sender<Option<Credentials>>,
@@ -1164,6 +1213,11 @@ impl RdpServer {
                     .context("failed to write display update")?;
                 stats.write += t.elapsed();
                 stats.bytes += len as u64;
+                #[cfg(feature = "egfx")]
+                {
+                    let wait = stats.budget.spend(std::time::Instant::now(), len);
+                    if !wait.is_zero() { tokio::time::sleep(wait).await; }
+                }
                 // Input and display share a select! task. A fast socket can
                 // accept a full frame without yielding to the input reader.
                 burst_bytes += len;
@@ -1344,6 +1398,7 @@ impl RdpServer {
         io_channel_id: u16,
         user_channel_id: u16,
         message_channel_id: Option<u16>,
+        wait_for_graphics: bool,
         mut encoder: UpdateEncoder,
         display_updates: &mut dyn RdpServerDisplayUpdates,
     ) -> Result<RunState>
@@ -1409,6 +1464,13 @@ impl RdpServer {
             let allow_slide = encoder.scrblt;
             #[cfg(feature = "egfx")]
             let mut output = crate::encoder::desktop::Output::default();
+            // 그래픽 채널을 쓸 클라이언트에 옛 방식 화면을 먼저 보냈다가 갈아타면 창이 검게 남는 일이 있었다.
+            // 채널이 열릴 때까지 화면을 들고 기다리고, 끝내 안 열리면 옛 방식으로 보낸다.
+            #[cfg(feature = "egfx")]
+            let mut graphics_wait = (wait_for_graphics && desktop.is_some())
+                .then(|| tokio::time::Instant::now() + GRAPHICS_WAIT);
+            #[cfg(not(feature = "egfx"))]
+            let mut graphics_wait: Option<tokio::time::Instant> = { let _ = wait_for_graphics; None };
 
             loop {
                 // A redraw is the last whole frame sent again, after dropping the
@@ -1449,11 +1511,19 @@ impl RdpServer {
                     } => {
                         next_refresh = None;
                         #[cfg(feature = "egfx")]
-                        output.finish_startup();
+                        output.startup_tick();
                         retries += 1;
                         redraw = true;
                         info!(retries, "startup full redraw");
                         encoder.reset_framebuffer();
+                        Ok(last_frame.clone().map(DisplayUpdate::Bitmap))
+                    }
+                    () = async {
+                        if let Some(at) = graphics_wait { tokio::time::sleep_until(at).await; }
+                        else { std::future::pending::<()>().await; }
+                    }, if last_frame.is_some() => {
+                        graphics_wait = None;
+                        info!("그래픽 채널이 열리지 않아 옛 방식으로 보냄");
                         Ok(last_frame.clone().map(DisplayUpdate::Bitmap))
                     }
                     () = refresh_requested.notified(), if last_frame.is_some() => {
@@ -1487,6 +1557,7 @@ impl RdpServer {
                                 let _guard = probe_server.lock().await;
                                 let mut gfx = handle.lock().map_err(|_| anyhow::anyhow!("graphics lock"))?;
                                 if gfx.is_ready() && encoder.is_full_frame(b) && !repairing {
+                                    encoder.motion.allow_video(crate::gfx::video_enabled() && gfx.supports_avc420());
                                     let (id, mapped) = output.bind(&mut gfx, b.width.get(), b.height.get(), redraw)?;
                                     if mapped {
                                         info!(id, redraw, "RDPGFX 화면 연결");
@@ -1500,8 +1571,12 @@ impl RdpServer {
                                     Some((id, gfx.channel_id().context("graphics channel")?, gfx.drain_output()))
                                 } else { None }
                             };
+                            if ready.is_some() { graphics_wait = None; }
+                            // 채널이 열리면 refresh_requested가 울려 들고 있던 화면을 보낸다.
+                            if graphics_wait.is_some() { continue; }
                             if let Some((id, channel, setup)) = ready {
                                 let b = b.clone();
+                                let seq = b.tiles.as_ref().map(|t| t.seq);
                                 let svc = *svc;
                                 let (enc, batches) = task::spawn_blocking(move || -> Result<_> {
                                     use crate::encoder::desktop::{frame,wire};
@@ -1510,10 +1585,12 @@ impl RdpServer {
                                 }).await??;
                                 encoder = enc;
                                 encoder.scrblt = true;
-                                settle = encoder.sliding.then(|| tokio::time::Instant::now() + Duration::from_millis(90));
+                                settle = if encoder.sliding { Some(Duration::from_millis(90)) } else { encoder.motion.rest_delay() }
+                                    .map(|delay| tokio::time::Instant::now() + delay);
                                 if batches.is_empty() { continue; }
                                 let size = batches.iter().map(Vec::len).sum::<usize>();
-                                let measurement = message_channel_id.filter(|_| size >= 32768).and_then(|ch| {
+                                let measurement = message_channel_id.filter(|_| size >= 32768
+                                    && stats.budget.has_room(std::time::Instant::now(), size)).and_then(|ch| {
                                     let mut s = probe_server.try_lock().ok()?;
                                     s.autodetect.as_mut()?.begin_bandwidth(size).map(|seq| (ch,seq))
                                 });
@@ -1521,25 +1598,53 @@ impl RdpServer {
                                     display_writer.write_all(&encode_autodetect_request(AutoDetectRequest::bw_start_continuous(seq),ch,user_channel_id)?).await?;
                                 }
                                 let start = std::time::Instant::now();
+                                // 한도를 지키느라 일부러 쉰 시간. 회선이 느린 것과 구별한다.
+                                let mut held = Duration::ZERO;
                                 for data in batches {
                                     display_writer.write_all(&data).await?;
                                     task::yield_now().await;
+                                    let now = std::time::Instant::now();
+                                    let wait = stats.budget.spend(now, data.len());
+                                    if !wait.is_zero() {
+                                        tokio::time::sleep(wait).await;
+                                        held += now.elapsed();
+                                    }
                                 }
                                 if let Some((ch,seq)) = measurement {
                                     display_writer.write_all(&encode_autodetect_request(AutoDetectRequest::bw_stop_continuous(seq),ch,user_channel_id)?).await?;
                                 }
-                                if output.take_retry() {
-                                    next_refresh = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                if let Some(delay) = output.take_retry(start.elapsed().saturating_sub(held)) {
+                                    next_refresh = Some(tokio::time::Instant::now() + delay);
                                 }
-                                stats.write += start.elapsed();
+                                // 응답을 기다린 시간까지 넣으면, 왕복이 긴 회선을 느린 회선으로 잘못 본다.
+                                let wrote = start.elapsed().saturating_sub(held);
+                                stats.write += wrote;
                                 stats.encode += start.duration_since(t);
                                 stats.bytes += size as u64;
                                 stats.frames += 1;
                                 stats.slowest = stats.slowest.max(t.elapsed());
-                                stats.maybe_log();
                                 // Wait before sampling the latest capture, never between
                                 // a surface copy and its corrections or under a lock.
-                                pacing.after_frame(encoder.frame_id).await;
+                                let paced = std::time::Instant::now();
+                                pacing.rate = encoder.motion.rate();
+                                pacing.after_frame(encoder.frame_id, size).await;
+                                if let Some(rate) = pacing.take_measured() { encoder.motion.measured(rate); }
+                                let ack = paced.elapsed();
+                                stats.wait += ack;
+                                stats.held += held;
+                                encoder.motion.sent(t.elapsed(), wrote, size);
+                                let now = std::time::Instant::now();
+                                let gap = stats.last.replace(now).map(|at| now - at);
+                                if let (true, Some(gap)) = (encoder.motion.moving, gap) {
+                                    stats.moving += 1;
+                                    stats.moving_time += gap;
+                                    stats.moving_bytes += size as u64;
+                                }
+                                let spent = crate::encoder::desktop::Spent { encode: start.duration_since(t), write: wrote, held, ack };
+                                stats.cadence.add(encoder.motion.moving, gap, spent, seq);
+                                stats.videos += std::mem::take(&mut encoder.motion.videos);
+                                if let Some(low) = encoder.motion.take_lowest() { stats.lowest = Some(stats.lowest.map_or(low, |l| l.min(low))); }
+                                stats.maybe_log();
                                 if encoder.sliding { slides += 1; }
                                 else if slides > 0 {
                                     debug!(slides, "RDPGFX horizontal frames");
@@ -1891,6 +1996,7 @@ impl RdpServer {
                 result.io_channel_id,
                 result.user_channel_id,
                 result.message_channel_id.filter(|_| result.network_detection),
+                result.graphics_pipeline,
                 encoder,
                 display_updates.as_mut(),
             )

@@ -11,6 +11,7 @@ import Foundation
 final class VirtualDisplay {
     private var display: NSObject?
     private(set) var displayID: CGDirectDisplayID?
+    private var serial = 1
 
     /// width, height: 포인트 크기 (예: 1512x982). Retina처럼 2배 픽셀로 만든다.
     func create(width: Int, height: Int) -> Bool {
@@ -30,7 +31,7 @@ final class VirtualDisplay {
         desc.setValue(NSValue(size: NSSize(width: Double(width) * 0.2, height: Double(height) * 0.2)), forKey: "sizeInMillimeters")
         desc.setValue(0x3D9E, forKey: "vendorID")
         desc.setValue(0x1234, forKey: "productID")
-        desc.setValue(1, forKey: "serialNum")
+        desc.setValue(serial, forKey: "serialNum")
 
         typealias InitDesc = @convention(c) (AnyObject, Selector, AnyObject) -> Unmanaged<AnyObject>?
         typealias InitMode = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> Unmanaged<AnyObject>?
@@ -67,6 +68,19 @@ final class VirtualDisplay {
         display = d
         displayID = id
         return true
+    }
+
+    /// 새 가상 화면을 먼저 만들고 옛것을 없앤다. 그 사이 화면이 하나도 없으면 Mac이 잠들 수 있다.
+    func replace(width: Int, height: Int) -> Bool {
+        guard let old = display, let oldID = displayID else { return false }
+        display = nil
+        displayID = nil
+        serial = serial == 1 ? 2 : 1
+        if create(width: width, height: height) { return true }
+        serial = serial == 1 ? 2 : 1
+        display = old
+        displayID = oldID
+        return false
     }
 
     func destroy() {

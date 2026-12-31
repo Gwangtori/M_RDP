@@ -22,7 +22,7 @@ fn screen(offset: usize, noise: u8) -> BitmapUpdate {
             data[i..i+4].copy_from_slice(&[value, hash, value, 255]);
         }
     }
-    BitmapUpdate { x:0, y:0, width:(W as u16).try_into().unwrap(), height:(H as u16).try_into().unwrap(),
+    BitmapUpdate { tiles: None, x:0, y:0, width:(W as u16).try_into().unwrap(), height:(H as u16).try_into().unwrap(),
         format: PixelFormat::BgrA32, data:data.into(), stride:STRIDE.try_into().unwrap() }
 }
 

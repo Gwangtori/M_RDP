@@ -7,6 +7,7 @@ pub mod display;
 pub mod inject;
 pub mod keymap;
 mod admission;
+mod link;
 pub mod session;
 pub mod clipboard;
 pub mod tls;
@@ -65,6 +66,56 @@ pub unsafe extern "C" fn mrdp_input_kind(batch: *const c_void) -> i32 {
 }
 
 #[test]
+fn two_quickly_cut_video_sessions_are_followed_by_one_without_video() {
+    let (t, s) = (std::time::Instant::now(), std::time::Duration::from_secs);
+    let mut v = ironrdp_server::VideoTrial::new();
+    assert!(v.allow(t));
+    // 한 번 금방 끊은 것은 그냥 다시 접속한 것이다.
+    v.started(t); v.ended(t + s(10));
+    assert!(v.allow(t + s(12)));
+    v.started(t + s(12)); v.ended(t + s(20));
+    assert!(!v.allow(t + s(22)));
+    // 그 접속이 끝나면 다시 H.264를 쓴다.
+    v.ended(t + s(30));
+    assert!(v.allow(t + s(31)));
+    // 오래 썼으면 (34초도) 그 앞에 금방 끊은 것은 잊는다.
+    v.started(t + s(31)); v.ended(t + s(40));
+    assert!(v.allow(t + s(41)));
+    v.started(t + s(41)); v.ended(t + s(75));
+    assert!(v.allow(t + s(76)));
+    v.started(t + s(76)); v.ended(t + s(80));
+    assert!(v.allow(t + s(81)));
+    // 한참 뒤에 다시 접속해도 잊는다.
+    v.started(t + s(81)); v.ended(t + s(85));
+    assert!(v.allow(t + s(300)));
+    v.started(t + s(300)); v.ended(t + s(305));
+    assert!(v.allow(t + s(306)));
+}
+
+/// 밀린 화면 전환을 정리할 때 쓴다. -1 왼쪽, 1 오른쪽 전환, 2 순서가 바뀌어도 되는 것(수정자만, 마우스 이동), 0 그 밖.
+///
+/// # Safety
+/// Borrow a live on_keys batch before posting or discarding it.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_space_step(batch: *const c_void) -> i32 {
+    use keymap::{Action, vk};
+    match unsafe { batch.cast::<session::InputBatch>().as_ref() } {
+        Some(session::InputBatch::Keys(keys)) => match keys.as_slice() {
+            chord if is_space_chord(chord) => if matches!(chord[0], Action::Key { code: vk::LEFT, .. }) { -1 } else { 1 },
+            _ if keys.iter().all(|a| matches!(a, Action::Modifier { .. })) => 2,
+            _ => 0,
+        },
+        Some(session::InputBatch::Pointer(_, ironrdp_server::MouseEvent::Move { .. } | ironrdp_server::MouseEvent::RelMove { .. }, ..)) => 2,
+        _ => 0,
+    }
+}
+
+/// Win+←/→가 바뀐 ⌃← / ⌃→ 하나
+pub(crate) fn is_space_chord(actions: &[keymap::Action]) -> bool {
+    matches!(actions, [keymap::Action::Key { code: keymap::vk::LEFT | keymap::vk::RIGHT, down: true, flags: keymap::flags::CONTROL }])
+}
+
+#[test]
 fn only_control_horizontal_arrows_are_space_shortcuts() {
     use keymap::{flags::*, vk::{LEFT, RIGHT, UP}};
     for (code, down, flags, kind) in [(LEFT,true,CONTROL,1),(RIGHT,true,CONTROL,1),
@@ -72,6 +123,8 @@ fn only_control_horizontal_arrows_are_space_shortcuts() {
         (RIGHT,false,CONTROL,3)] {
         let batch = session::InputBatch::Keys(vec![keymap::Action::Key{code,down,flags}]);
         assert_eq!(unsafe { mrdp_input_kind(std::ptr::from_ref(&batch).cast()) },kind);
+        let step = match (kind, code) { (1, LEFT) => -1, (1, _) => 1, _ => 0 };
+        assert_eq!(unsafe { mrdp_space_step(std::ptr::from_ref(&batch).cast()) },step);
     }
 }
 
@@ -222,6 +275,18 @@ pub extern "C" fn mrdp_clipboard_epoch() -> u64 {
     clipboard_hub().epoch()
 }
 
+/// 지금 클립보드의 주인이 Windows인지 (접속 직후 Mac 것으로 덮어쓰지 않기 위해)
+#[no_mangle]
+pub extern "C" fn mrdp_clipboard_remote_owned() -> bool {
+    clipboard_hub().remote_owned()
+}
+
+/// Windows가 복사한 내용이 오는 중인지
+#[no_mangle]
+pub extern "C" fn mrdp_clipboard_expecting() -> bool {
+    clipboard_hub().expecting()
+}
+
 /// 클립보드 동기화 켜기/끄기
 #[no_mangle]
 pub extern "C" fn mrdp_set_clipboard_sync(on: bool) {
@@ -315,7 +380,7 @@ impl std::io::Write for RotatingLog {
 fn init_logging(data_dir: &std::path::Path) {
     LOG_INIT.get_or_init(|| {
         use tracing_subscriber::EnvFilter;
-        let filter = EnvFilter::try_from_env("MRDP_LOG").unwrap_or_else(|_| EnvFilter::new("info,ironrdp_server::encoder=error"));
+        let filter = EnvFilter::try_from_env("MRDP_LOG").unwrap_or_else(|_| EnvFilter::new("info,ironrdp_server::encoder=error,ironrdp_server::encoder::desktop::desktop_motion=info"));
         let file = RotatingLog::open(data_dir.join("mrdp.log"));
         match file {
             Ok(f) => {
@@ -441,6 +506,7 @@ fn build_server(
         .with_input_handler(InputHandler(session))
         .with_display_handler(display)
         .with_honor_client_desktop_size(true)
+        .with_display_suppressed_handle(Arc::clone(&frames().suppressed))
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory {
             hub: Arc::clone(clipboard_hub()),
             sink: clip_sink,
@@ -530,6 +596,52 @@ pub unsafe extern "C" fn mrdp_push_frame(bgra: *const u8, width: u32, height: u3
     frames().push_frame(Frame { width: w, height: h, stride: stride as usize, data });
 }
 
+/// `mrdp_push_shared_frame`으로 받은 화면. 마지막 참조가 사라지면 주인에게 돌려준다.
+struct SharedFrame {
+    data: *const u8,
+    len: usize,
+    owner: *mut std::ffi::c_void,
+    release: extern "C" fn(*mut std::ffi::c_void),
+}
+
+// SAFETY: 돌려줄 때까지 내용이 바뀌지 않고, release는 어느 스레드에서 불러도 된다 (아래 함수의 조건).
+unsafe impl Send for SharedFrame {}
+
+impl AsRef<[u8]> for SharedFrame {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: data..data+len은 release를 부를 때까지 읽을 수 있다.
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for SharedFrame {
+    fn drop(&mut self) {
+        (self.release)(self.owner);
+    }
+}
+
+/// 새 화면을 복사하지 않고 넣는다. 어떤 경우든 `release(owner)`를 정확히 한 번 부른다.
+///
+/// # Safety
+/// `bgra`는 `stride * height` 바이트를 읽을 수 있어야 하고, `release`가 불릴 때까지 내용이 바뀌면 안 된다.
+/// `release`는 어느 스레드에서 불러도 되어야 한다.
+/// `changed`는 NULL이거나 `changed_len`바이트를 읽을 수 있어야 한다. 부르는 동안에만 읽는다.
+#[no_mangle]
+pub unsafe extern "C" fn mrdp_push_shared_frame(
+    bgra: *const u8, width: u32, height: u32, stride: u32,
+    owner: *mut std::ffi::c_void, release: extern "C" fn(*mut std::ffi::c_void),
+    changed: *const u8, changed_len: usize,
+) {
+    let frame = SharedFrame { data: bgra, len: stride as usize * height as usize, owner, release };
+    let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else { return };
+    if bgra.is_null() || w == 0 || h == 0 || (stride as usize) < usize::from(w) * 4 {
+        return;
+    }
+    // SAFETY: 위 문서 참고
+    let changed = (!changed.is_null()).then(|| unsafe { std::slice::from_raw_parts(changed, changed_len) });
+    frames().push_changed(Frame { width: w, height: h, stride: stride as usize, data: Bytes::from_owner(frame) }, changed);
+}
+
 /// Mac 화면 크기 (포인트). 캡처는 접속 중에만 돌기 때문에 접속 협상 때 쓸 크기를 미리 알려 준다.
 #[no_mangle]
 pub extern "C" fn mrdp_set_desktop_size(width: u32, height: u32) {
@@ -574,6 +686,12 @@ pub unsafe extern "C" fn mrdp_set_display_modes(pairs: *const u32, count: usize)
         .filter_map(|c| Some(ironrdp_server::DesktopSize { width: u16::try_from(c[0]).ok()?, height: u16::try_from(c[1]).ok()? }))
         .collect();
     frames().set_modes(modes);
+}
+
+/// 크게 움직이는 화면을 H.264로 보낼지 (켜면 다음 접속부터)
+#[no_mangle]
+pub extern "C" fn mrdp_set_video(on: bool) {
+    ironrdp_server::set_video_enabled(on);
 }
 
 #[no_mangle]
@@ -780,5 +898,40 @@ mod log_tests {
         let reopened = super::RotatingLog::open(path).unwrap();
         assert_eq!(reopened.size, cur);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod shared_frame_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    extern "C" fn release(owner: *mut std::ffi::c_void) {
+        // SAFETY: 아래 시험이 넘긴 카운터이며 시험이 끝날 때까지 살아 있다.
+        unsafe { &*owner.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn frame_is_released_once_and_never_written() {
+        let count = AtomicUsize::new(0);
+        let owner = std::ptr::from_ref(&count).cast_mut().cast();
+        let pixels = vec![7u8; 8 * 4 * 4];
+        // 잘못된 크기여도 돌려준다.
+        // SAFETY: pixels는 시험 내내 살아 있고 바뀌지 않는다.
+        unsafe { super::mrdp_push_shared_frame(pixels.as_ptr(), 8, 4, 8, owner, release, std::ptr::null(), 0) };
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        let data = bytes::Bytes::from_owner(super::SharedFrame {
+            data: pixels.as_ptr(), len: pixels.len(), owner, release,
+        });
+        // 인코더가 이전 화면을 고쳐 쓸 때는 따로 복사한 것이어야 한다.
+        let mut copy = bytes::BytesMut::from(data.clone());
+        copy[0] = 1;
+        assert_eq!(data[0], 7);
+        let other = data.clone();
+        drop(data);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        drop(other);
+        drop(copy);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }

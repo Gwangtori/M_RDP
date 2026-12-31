@@ -67,6 +67,16 @@ pub struct Framebuffer {
     pub format: PixelFormat,
     pub data: BytesMut,
     pub stride: usize,
+    /// M_RDP patch: 이 내용이 `Tiles::seq`가 몇인 화면과 똑같은지. 모르면 None
+    pub(crate) seq: Option<u64>,
+}
+
+/// M_RDP patch: 64×64 타일마다 마지막으로 바뀐 화면의 번호. 화면을 건너뛰어도 그 사이에 바뀐 곳을 안다.
+#[derive(Clone)]
+pub struct Tiles {
+    /// 이 화면의 번호 (1부터, 화면마다 커진다)
+    pub seq: u64,
+    pub changed: std::sync::Arc<[u64]>,
 }
 
 impl TryInto<Framebuffer> for BitmapUpdate {
@@ -81,6 +91,7 @@ impl TryInto<Framebuffer> for BitmapUpdate {
             format: self.format,
             data: self.data.into(),
             stride: self.stride.get(),
+            seq: None,
         })
     }
 }
@@ -99,10 +110,12 @@ impl Framebuffer {
             format,
             data,
             stride: bpp * w,
+            seq: None,
         }
     }
 
     pub fn update(&mut self, bitmap: &BitmapUpdate) {
+        self.seq = None;
         if self.format != bitmap.format {
             warn!("Bitmap format mismatch, unsupported");
             return;
@@ -161,6 +174,8 @@ pub struct BitmapUpdate {
     pub format: PixelFormat,
     pub data: Bytes,
     pub stride: NonZeroUsize,
+    /// 어디가 바뀌었는지 알면 그곳만 비교한다. 모르면 None (전체를 비교)
+    pub tiles: Option<Tiles>,
 }
 
 impl BitmapUpdate {
@@ -186,7 +201,7 @@ impl BitmapUpdate {
     /// # use bytes::Bytes;
     /// # use ironrdp_graphics::image_processing::PixelFormat;
     /// # use ironrdp_server::BitmapUpdate;
-    /// let original = BitmapUpdate {
+    /// let original = BitmapUpdate { tiles: None,
     ///     x: 0,
     ///     y: 0,
     ///     width: NonZeroU16::new(100).unwrap(),
@@ -215,6 +230,7 @@ impl BitmapUpdate {
                 format: self.format,
                 data: self.data.slice(start..end),
                 stride: self.stride,
+                tiles: None,
             })
         }
     }
@@ -331,7 +347,7 @@ mod tests {
         let stride = NonZeroUsize::new(width * bpp).unwrap();
         let height = 20;
         let data = vec![1u8; height * stride.get()];
-        let update = BitmapUpdate {
+        let update = BitmapUpdate { tiles: None,
             x: 1,
             y: 2,
             width: NonZeroU16::new(15).unwrap(),

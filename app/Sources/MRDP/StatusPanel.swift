@@ -22,6 +22,7 @@ final class StatusModel: ObservableObject {
     @Published var sendCursorShape = ServerController.sendCursorShape
     @Published var clipboardSync = ServerController.clipboardSync
     @Published var fillHeight = ServerController.fillHeight
+    @Published var sendVideo = ServerController.sendVideo
     @Published var matchResolution = ServerController.matchResolution
     @Published var preventSleep = ServerController.preventSleep
     @Published var lidSleepDisabled = false
@@ -45,6 +46,7 @@ final class StatusModel: ObservableObject {
     var onQuit: () -> Void = {}
     var onClipboard: (Bool) -> Void = { _ in }
     var onFillHeight: (Bool) -> Void = { _ in }
+    var onSendVideo: (Bool) -> Void = { _ in }
     var onMatchResolution: (Bool) -> Void = { _ in }
     var onPreventSleep: (Bool) -> Void = { _ in }
     var onLidSleep: (Bool) -> Void = { _ in }
@@ -429,6 +431,8 @@ struct StatusPanelView: View {
                 }
                 Toggle("높이에 맞춰 확대 · 가장자리에서 좌우 이동",
                        isOn: model.binding(\.fillHeight, model.onFillHeight))
+                Toggle("움직이는 화면을 영상(H.264)으로 전송 · 다음 접속부터",
+                       isOn: model.binding(\.sendVideo, model.onSendVideo))
                 Button("로그 보기") { model.onOpenLog() }
                 if model.state == .connected {
                     Button("원격 화면 새로 고침") { model.onRefreshScreen() }

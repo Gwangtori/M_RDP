@@ -36,6 +36,8 @@ debug = false
 strip = "debuginfo"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+rayon = "1"
 ironrdp-egfx = "0.3"
 ironrdp-dvc = "0.8"
 ironrdp-svc = "0.8"

@@ -70,6 +70,10 @@ struct Inner {
     hub: std::sync::Weak<ClipboardHub>,
     retries: u8,
     local_owner: bool,
+    /// Windows가 내용이 있는 클립보드를 알렸고, 그 뒤 Mac에서 새로 복사하지 않음
+    remote_owner: bool,
+    /// Windows에 내용을 요청한 때의 epoch와 시각. 답을 앱에 넘길 때까지 남는다.
+    expecting: std::cell::Cell<Option<(u64, std::time::Instant)>>,
     session: Arc<()>,
     sharing: Arc<()>,
 }
@@ -94,6 +98,17 @@ impl ClipboardHub {
         if !on && i.ready {
             i.offer();
         }
+    }
+
+    /// 지금 클립보드의 주인이 Windows인지
+    pub fn remote_owned(&self) -> bool {
+        self.lock().remote_owner
+    }
+
+    /// Windows가 복사한 내용을 요청해 놓고 기다리는 중인지
+    pub fn expecting(&self) -> bool {
+        let i = self.lock();
+        i.enabled && i.expecting.get().is_some_and(|(epoch, at)| epoch == i.epoch && at.elapsed() < EXPECT_LIMIT)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -132,7 +147,13 @@ impl ClipboardHub {
             return;
         }
         i.epoch = i.epoch.wrapping_add(1);
+        if i.remote_owner && text.is_none() && dib.is_none() {
+            // Mac에서 파일처럼 넘길 수 없는 것을 복사했거나 클립보드가 비워졌다. 빈 목록을 보내면
+            // Windows에서 복사해 둔 것까지 지워지므로 알리지 않는다. 오던 내용은 버린다 (epoch).
+            return;
+        }
         i.local_owner = true;
+        i.remote_owner = false;
         i.retries = 0;
         info!(
             text_len = text.as_ref().map(|t| t.chars().count()),
@@ -186,6 +207,8 @@ impl Inner {
     fn invalidate(&mut self) {
         self.offered = None;
         self.local_owner = false;
+        self.remote_owner = false;
+        self.expecting.set(None);
         self.retries = 0;
         self.epoch = self.epoch.wrapping_add(1);
         self.sharing = Arc::new(());
@@ -228,6 +251,9 @@ impl_as_any!(Backend);
 
 /// 붙여넣기 요청에 이 시간 안에 응답이 없으면 버린다. 큰 그림도 보통 몇 초 안에 온다.
 const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 이만큼 지나도 내용이 안 오면 붙여넣기를 더 붙잡아 두지 않는다.
+const EXPECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// 응답 뒤 이 시간 안에 온 복사 알림만 "반복"으로 본다. 사람이 다시 복사한 것은 늦추지 않는다.
 const REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -277,7 +303,10 @@ macro_rules! request_paste {
                     }
                 });
             }
-            _ => ClipboardHub::send($i, ClipboardMessage::SendInitiatePaste(format)),
+            _ => {
+                $i.expecting.set(Some((epoch, now)));
+                ClipboardHub::send($i, ClipboardMessage::SendInitiatePaste(format));
+            }
         }
     }};
 }
@@ -381,6 +410,7 @@ impl CliprdrBackend for Backend {
             i.sharing = Arc::new(());
             i.epoch = i.epoch.wrapping_add(1);
             i.local_owner = false;
+            i.remote_owner = !available_formats.is_empty();
             i.local_text = None;
             i.local_dib = None;
         }
@@ -402,6 +432,7 @@ impl CliprdrBackend for Backend {
                 delay = Some(due.saturating_duration_since(now));
             } else {
                 self.deferred = want.map(|f| (f, i.epoch));
+                if want.is_some() { i.expecting.set(Some((i.epoch, now))); }
                 return;
             }
         }
@@ -458,6 +489,8 @@ impl CliprdrBackend for Backend {
             || (format != ClipboardFormatId::CF_UNICODETEXT && !plausible_image(response.data())) {
             if let Some(next) = self.alternatives.pop_front() {
                 request_paste!(self, &i, next, epoch);
+            } else {
+                i.expecting.set(None);
             }
             return;
         }
@@ -469,6 +502,9 @@ impl CliprdrBackend for Backend {
         } else if let Ok(text) = response.to_unicode_string() {
             (self.sink.0)(text.replace("\r\n", "\n"), epoch);
         }
+        // 앱에 넘긴 뒤에 내린다. 먼저 내리면 그 사이의 붙여넣기가 이전 내용을 쓴다.
+        let i = self.hub.0.lock();
+        if i.expecting.get().is_some_and(|(e, _)| e == epoch) { i.expecting.set(None); }
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
@@ -594,6 +630,76 @@ mod tests {
             assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(_)))));
             backend.on_format_list_response(true);
         }
+    }
+
+    /// 접속하면 Windows가 자기 클립보드를 먼저 알리고, 곧이어 앱이 Mac 클립보드를 확인한다.
+    /// 이때 Windows 것이 살아남아야 한다 (2026-12-24: Mac에 있던 스크린샷이 늘 덮어씀).
+    #[test]
+    fn windows_clipboard_survives_connecting() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let images = Arc::new(Mutex::new(0));
+        let got = images.clone();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(|_, _| {}),
+            image_sink: Some(Arc::new(move |_, _| *got.lock().unwrap() += 1)) };
+        factory.set_sender(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        backend.on_remote_copy(&[ClipboardFormat::new(CF_DIB)]);
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiatePaste(_)))));
+        // 앱의 첫 확인
+        if !hub.remote_owned() { hub.set_local(None, Some(vec![1, 2, 3])); }
+        let mut pixel = vec![0; 44];
+        for (at, v) in [(0, 40), (4, 1), (8, 1), (12, 1), (14, 24)] { pixel[at] = v; }
+        assert!(hub.expecting());
+        backend.on_format_data_response(FormatDataResponse::new_data(pixel));
+        assert!(!hub.expecting());
+        assert_eq!(*images.lock().unwrap(), 1);
+        assert!(rx.try_recv().is_err(), "Mac 클립보드로 덮어쓰면 안 된다");
+        // 그 뒤 Mac에서 새로 복사하면 Mac 것이 이긴다.
+        hub.set_local(None, Some(vec![1, 2, 3]));
+        assert!(!hub.remote_owned());
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(_)))));
+        // Windows가 비어 있으면 Mac 것을 알린다.
+        backend.on_format_list_response(true);
+        backend.on_remote_copy(&[]);
+        assert!(!hub.remote_owned() && !hub.expecting());
+    }
+
+    /// Mac에서 파일을 복사하거나 암호 관리 앱이 클립보드를 비워도 Windows에서 복사한 것은 남아야 한다.
+    #[test]
+    fn unshareable_mac_copy_leaves_windows_clipboard_alone() {
+        let hub = ClipboardHub::new(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let out = text.clone();
+        let mut factory = Factory { hub: hub.clone(), sink: Arc::new(move |s, _| out.lock().unwrap().push(s)), image_sink: None };
+        factory.set_sender(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        backend.on_ready();
+        let copy = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+        backend.on_remote_copy(&copy);
+        assert!(rx.try_recv().is_ok());
+        hub.set_local(None, None);
+        assert!(rx.try_recv().is_err(), "Windows 클립보드를 지웠다");
+        // 그 전에 요청한 내용이 늦게 와서 Mac의 새 복사를 덮어도 안 된다.
+        backend.on_format_data_response(FormatDataResponse::new_unicode_string("late"));
+        assert!(text.lock().unwrap().is_empty());
+        // Mac 것이 Windows에 가 있을 때는 지워야 한다 (암호 등).
+        hub.set_local_text("secret".into());
+        assert!(rx.try_recv().is_ok());
+        backend.on_format_list_response(true);
+        hub.set_local(None, None);
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::ScopedClipboard(_, ClipboardMessage::SendInitiateCopy(f))) if f.is_empty()));
+        // 앞의 요청에 답하기 전에 Windows에서 또 복사해도, 기다리는 중으로 본다.
+        backend.on_remote_copy(&copy);
+        backend.on_remote_copy(&copy);
+        assert!(hub.expecting());
+        backend.on_format_data_response(FormatDataResponse::new_unicode_string("first"));
+        assert!(hub.expecting());
+        backend.on_format_data_response(FormatDataResponse::new_unicode_string("second"));
+        assert!(!hub.expecting());
+        assert_eq!(*text.lock().unwrap(), ["second"]);
     }
 
     #[test]

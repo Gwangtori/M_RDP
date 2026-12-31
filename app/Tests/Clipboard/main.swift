@@ -6,11 +6,20 @@ func mrdp_active_ipv4() -> UInt32 {
 }
 
 enum ServerController {
-    static func log(_ message: String) { fatalError(message) }
+    nonisolated(unsafe) static var allowed = false
+    nonisolated(unsafe) static var skipped = 0
+    static func log(_ message: String) {
+        guard allowed else { fatalError(message) }
+        skipped += 1
+    }
 }
 
 @MainActor var sent: [(String?, Data?)] = []
 @MainActor var epoch: UInt64 = 1
+@MainActor var remoteOwned = false
+@MainActor func mrdp_clipboard_remote_owned() -> Bool { remoteOwned }
+@MainActor var expecting = false
+@MainActor func mrdp_clipboard_expecting() -> Bool { expecting }
 @MainActor func mrdp_clipboard_epoch() -> UInt64 { epoch }
 @MainActor func mrdp_clipboard_set_local(_ text: UnsafePointer<CChar>?, _ dib: UnsafePointer<UInt8>?, _ count: Int) {
     sent.append((text.map { String(cString: $0) }, dib.map { Data(bytes: $0, count: count) }))
@@ -20,7 +29,9 @@ enum ServerController {
     @MainActor static func main() {
         let pb = NSPasteboard.withUniqueName()
         defer { pb.releaseGlobally() }
-        let sync = ClipboardSync(pasteboard: pb)
+        // 처음 몇 가지는 VM의 클립보드 다리가 같은 복사를 먼저 넣는 경우다.
+        var bridged = false
+        let sync = ClipboardSync(pasteboard: pb, vmGuest: { bridged })
         let text = "한글\nClipboard 🖥"
         pb.setString(text, forType: .string)
         sync.start()
@@ -68,7 +79,9 @@ enum ServerController {
         // The VM clipboard bridge can update the board before the next poll.
         pb.clearContents()
         pb.setData(png, forType: .png)
+        bridged = true
         sync.setImageFromRemote(dib: dib, epoch: 1)
+        bridged = false
         sync.poll()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
         precondition(sent.count == 3 && pb.data(forType: .tiff) != nil, "in-flight Windows image echoed")
@@ -309,6 +322,120 @@ enum ServerController {
             precondition(pb.types?.isEmpty == true)
             check.stop()
         }
+        // 접속: Windows에 내용이 있으면 Mac 스크린샷을 알리지 않고, 비어 있으면 알린다.
+        for owned in [true, false] {
+            remoteOwned = owned
+            pb.clearContents()
+            pb.setData(png, forType: .png)
+            let offers = sent.count
+            let link = ClipboardSync(pasteboard: pb, vmGuest: { false }, foreground: { activePID })
+            link.start()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            precondition(sent.count == offers + (owned ? 0 : 1), "connect offer, owned \(owned)")
+            // 접속한 뒤 새로 찍은 것은 언제나 알린다.
+            pb.clearContents()
+            pb.setData(tiff, forType: .tiff)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            precondition(sent.count == offers + (owned ? 1 : 2), "fresh screenshot lost")
+            link.stop()
+        }
+        // 접속하면서 딸려 온 Windows 내용: Mac에서 새로 복사한 것은 덮지 않고, 전부터 있던 것은 덮는다.
+        for fresh in [true, false] {
+            pb.clearContents()
+            pb.setString("mac", forType: .string)
+            let link = ClipboardSync(pasteboard: pb, vmGuest: { false }, foreground: { activePID }, uptime: { clock.now })
+            if fresh { pb.clearContents(); pb.setString("mac", forType: .string) }
+            link.start()
+            expecting = true
+            var pasted = ""
+            link.deliver(paste: true) { if $0 { pasted = pb.string(forType: .string) ?? "-" } }
+            expecting = false
+            link.setFromRemote("win")
+            precondition(pasted == (fresh ? "mac" : "win"), "connect, fresh \(fresh): \(pasted)")
+            // 접속한 뒤 Windows에서 새로 복사하면 언제나 들어온다.
+            clock.now += 3; epoch += 1
+            link.setFromRemote("win 2")
+            precondition(pb.string(forType: .string) == "win 2")
+            // Mac에서 복사하고 끊었다가 다시 접속: 그대로 남고, 그 뒤 복사도 정상이다.
+            link.stop()
+            pb.clearContents(); pb.setString("away", forType: .string)
+            link.start()
+            link.setFromRemote("win 2")
+            precondition(pb.string(forType: .string) == "away")
+            link.stop()
+        }
+        remoteOwned = false
+        // 접속 중: Mac에서 방금 복사했으면, 그 전에 요청한 Windows 내용이 늦게 와도 덮지 않는다.
+        do {
+            let link = ClipboardSync(pasteboard: pb, vmGuest: { false }, foreground: { activePID })
+            link.start()
+            pb.clearContents(); pb.setString("mac", forType: .string)
+            link.setFromRemote("late")
+            precondition(pb.string(forType: .string) == "mac" && sent.last?.0 == "mac")
+            pb.clearContents(); pb.setData(png, forType: .png)
+            link.setImageFromRemote(dib: dib, epoch: epoch)
+            link.setFromRemote("late")
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            precondition(pb.data(forType: .png) == png && sent.last?.1?.count == 48)
+            // 비워진 클립보드에는 Windows 내용이 들어간다.
+            pb.clearContents()
+            link.setFromRemote("win")
+            precondition(pb.string(forType: .string) == "win")
+            // 같은 그림을 두 번 알리면: 붙여넣기는 살고, 클립보드는 한 번만 쓴다.
+            var pastes = 0
+            link.setImageFromRemote(dib: dib, epoch: epoch)
+            link.deliver(paste: true) { if $0 { pastes += 1 } }
+            link.setImageFromRemote(dib: dib, epoch: epoch)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            let written = pb.changeCount
+            precondition(pastes == 1 && pb.data(forType: .png) != nil, "paste lost on a repeated image")
+            link.setImageFromRemote(dib: dib, epoch: epoch)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            precondition(pb.changeCount == written, "same image rewrote the pasteboard")
+            // 서식·파일·앱 전용 복사는 건드리지 않고 바로 붙는다.
+            for kind in [NSPasteboard.PasteboardType.rtf, .fileURL, .init("com.example.private")] {
+                pb.clearContents()
+                pb.setData(Data((kind == .fileURL ? "file:///etc/hosts" : "{\\rtf1 a}").utf8), forType: kind)
+                let owner = pb.changeCount
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+                var ok = false
+                link.deliver(paste: true) { ok = $0 }
+                precondition(ok && pb.changeCount == owner && pb.data(forType: kind) != nil)
+            }
+            link.stop()
+        }
+        // Windows에서 복사한 직후의 ⌘V: 내용이 올 때까지 기다렸다가 그것을 붙인다.
+        for kind in ["image", "text", "same", "local", "never"] {
+            pb.clearContents()
+            pb.setString("old", forType: .string)
+            let link = ClipboardSync(pasteboard: pb, vmGuest: { false }, foreground: { activePID })
+            link.start()
+            expecting = true
+            var log: [String] = []
+            link.deliver(paste: true) { ok in
+                let what = pb.data(forType: .png) != nil ? "png" : pb.string(forType: .string) ?? "-"
+                log.append(ok ? what : "skip")
+            }
+            expecting = false
+            link.deliver(paste: false) { _ in log.append("up") }
+            precondition(log.isEmpty, "\(kind): pasted before the Windows copy arrived")
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+            precondition(log.isEmpty)
+            switch kind {
+            case "image": link.setImageFromRemote(dib: dib, epoch: epoch)
+            case "text": link.setFromRemote("win")
+            case "same": link.setFromRemote("old")
+            case "local": pb.clearContents(); pb.setString("mac", forType: .string)
+            default: ServerController.allowed = true
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: kind == "never" ? 3 : 0.5))
+            let want = ["image": "png", "text": "win", "same": "old", "local": "mac", "never": "skip"][kind]!
+            precondition(log == [want, "up"], "\(kind): \(log)")
+            ServerController.allowed = false
+            link.stop()
+        }
+        precondition(ServerController.skipped == 1)
+        print("PASS connect priority and paste right after a Windows copy")
         let quick = ClipboardSync(pasteboard: pb, vmGuest: { true }, uptime: { clock.now })
         quick.start()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))

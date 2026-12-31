@@ -1,4 +1,4 @@
-// swiftc -parse-as-library app/Sources/MRDP/InputSequencer.swift app/Tests/Sequencer/main.swift -o /tmp/input-sequence
+// swiftc -parse-as-library app/Sources/MRDP/InputSequencer.swift app/Sources/MRDP/SpacePosition.swift app/Tests/Sequencer/main.swift -o /tmp/input-sequence
 import Foundation
 
 @main struct Test {
@@ -135,6 +135,80 @@ import Foundation
         queue.drain()
         precondition(events == ["burst-0"])
         queue.reset()
+        // 빨리 누르면 밀린 전환은 둘까지만 기다린다. 키를 떼는 입력은 버리지 않는다.
+        queue.localGuest = false
+        queue.reset()
+        t += 5
+        events.removeAll()
+        func space(_ step: Int32, _ name: String) {
+            queue.submit(1, step: step) { events.append($0 ? name : "drop " + name) }
+            queue.submit(3) { if $0 { events.append("up") } }
+            queue.submit(0, step: 2) { if $0 { events.append("win") } }
+        }
+        func settle() { for _ in 0..<40 { t += 0.53; queue.drain() } }
+        func moves() -> [String] { events.filter { $0.hasPrefix("L") || $0.hasPrefix("R") } }
+        for n in 0..<30 { space(1, "R\(n)"); t += 0.01 }
+        settle()
+        precondition(moves() == ["R0", "R1", "R2"])
+        precondition(events.filter { $0.hasPrefix("drop") }.count == 27)
+        precondition(events.filter { $0 == "up" }.count == 30 && events.filter { $0 == "win" }.count == 30)
+        // 반대쪽을 누르면 기다리던 것은 버리고 바로 그쪽으로 간다.
+        events.removeAll()
+        for n in 0..<5 { space(1, "R\(n)") }
+        space(-1, "L")
+        settle()
+        precondition(moves() == ["R0", "L"])
+        // 천천히 누르면 하나도 버리지 않는다.
+        events.removeAll()
+        for n in 0..<6 { space(n % 2 == 0 ? 1 : -1, n % 2 == 0 ? "R" : "L"); t += 0.53; queue.drain() }
+        precondition(moves() == ["R", "L", "R", "L", "R", "L"])
+        // 사이에 글자를 쳤으면 그 글자가 갈 화면이 바뀌지 않게 앞의 전환은 그대로 둔다.
+        settle()
+        events.removeAll()
+        space(1, "R0"); space(1, "R1")
+        add(0, "Text")
+        space(-1, "L")
+        settle()
+        precondition(events.filter { $0 != "up" && $0 != "win" } == ["R0", "R1", "Text", "L"])
+        queue.reset()
+        // 데스크톱이 둘일 때: 갈 곳이 없는 쪽은 기다리지 않고 버리고, 전환 중에는 옛 자리를 믿지 않는다.
+        var place: (index: Int, count: Int)? = (0, 2)
+        let edge = InputSequencer(now: { t }, position: { place }, current: { nil })
+        var moved: [String] = []
+        func press(_ step: Int32) { edge.submit(1, step: step) { moved.append(($0 ? "" : "x") + (step < 0 ? "L" : "R")) } }
+        t += 5
+        press(-1); press(-1); press(1)
+        precondition(moved == ["xL", "xL", "R"])
+        // R이 아직 넘어가는 중이라 자리는 0이다. L을 버리면 안 된다.
+        press(-1)
+        t += 0.53
+        edge.drain()
+        precondition(moved == ["xL", "xL", "R", "L"])
+        // 넘어간 것이 확인되면 더 갈 곳이 없는 쪽은 바로 버리고 다음 것을 보낸다.
+        t += 5
+        moved = []
+        press(1)
+        press(1)
+        t += 0.30
+        place = (1, 2)
+        edge.spaceChanged()
+        t += 0.05
+        edge.drain()
+        precondition(moved == ["R", "xR"])
+        t += 0.01
+        press(-1)
+        precondition(moved == ["R", "xR", "L"])
+        // 자리를 읽지 못하면 예전처럼 모두 보낸다.
+        t += 5
+        moved = []
+        place = nil
+        press(-1); t += 0.53; press(-1)
+        precondition(moved == ["L", "L"])
+        precondition(SpacePosition.parse([]) == nil)
+        precondition(SpacePosition.parse([["Spaces": [["ManagedSpaceID": 1], ["ManagedSpaceID": 3]], "Current Space": ["ManagedSpaceID": 3]]])! == (1, 2))
+        precondition(SpacePosition.parse([["Spaces": [["ManagedSpaceID": 1]], "Current Space": ["ManagedSpaceID": 9]]]) == nil)
+        let live = SpacePosition.read()
+        print("지금 자리:", live.map { "\($0.index + 1)/\($0.count)" } ?? "모름")
         let real = InputSequencer(current: { nil })
         var posted = 0
         real.submit(1) { if $0 { posted += 1 } }

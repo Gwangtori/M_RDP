@@ -131,6 +131,9 @@ enum Emitted {
     Nothing,
 }
 
+/// 이 안에 이어 누른 화살표는 Win을 아직 누르고 있는 것으로 본다.
+const SPACE_CHAIN: std::time::Duration = std::time::Duration::from_millis(2000);
+
 #[derive(Debug, Default, Clone, Copy)]
 struct WinMods {
     lctrl: bool,
@@ -167,6 +170,11 @@ pub struct KeyMapper {
     /// Alt+Tab으로 ⌘를 대신 누르고 있는 중
     alt_tab_active: bool,
     last_space: Option<(u8, std::time::Instant)>,
+    /// Win+←/→로 화면을 전환한 마지막 시각. mstsc는 Win을 계속 누르고 있어도 첫 화살표 뒤에 Win을 뗐다고
+    /// 보내므로, 바로 이어진 화살표도 화면 전환으로 본다. 다른 키나 마우스 버튼을 누르면 끝난다.
+    space_chain: Option<std::time::Instant>,
+    /// Win+←/→로 마지막에 전환한 시각 (기록용)
+    last_win_space: Option<std::time::Instant>,
     /// 한국어 키보드의 한/영·한자 전용 키를 마지막으로 누른 시각.
     /// 이 키들은 뗌 신호 없이 누름만 오는 경우가 있어서, "눌린 상태"로 추적하면 두 번째부터 무시된다.
     last_ime_key: Option<(u8, std::time::Instant)>,
@@ -197,6 +205,8 @@ impl KeyMapper {
             pressed: HashMap::new(),
             alt_tab_active: false,
             last_space: None,
+            space_chain: None,
+            last_win_space: None,
             last_ime_key: None,
         }
     }
@@ -209,6 +219,15 @@ impl KeyMapper {
     pub fn terminal_mode(&self) -> bool {
         self.terminal_mode
     }
+
+    /// 방금(5초 안) Win+←/→로 전환했는지
+    pub fn recently_switched(&self) -> bool {
+        self.last_win_space.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+    }
+
+    pub fn end_space_chain(&mut self) { self.space_chain = None; }
+
+    pub fn win_held(&self) -> bool { self.win.lwin || self.win.rwin }
 
     /// 현재 Mac 수정자 플래그
     pub fn flags(&self) -> u64 {
@@ -295,6 +314,7 @@ impl KeyMapper {
         self.last_ime_key = None;
         self.guest_caps = None;
         self.last_space = None;
+        self.space_chain = None;
         self.high_surrogate = [None; 2];
         self.unicode_shortcuts.fill(false);
         self.win = WinMods::default();
@@ -449,6 +469,25 @@ impl KeyMapper {
         }
 
         self.last_ime_key = None;
+        // 터미널이 앞에 있으면 Win은 ⌘이다. 그래도 Win+←/→는 화면 전환(⌃)이어야 한다. 아니면 터미널이 있는
+        // 화면으로 넘어간 뒤부터 전환이 먹지 않는다. Win을 떼지 않고 이어 누를 수 있게 누른 키 자체를 바꾼다.
+        if matches!(phys, (sc::LEFT | sc::RIGHT, true)) && (self.win.lwin || self.win.rwin)
+            && !self.win.ctrl() && !self.win.alt() && !self.win.shift() {
+            for (win, command, control) in [(sc::LWIN, vk::COMMAND, vk::CONTROL), (sc::RWIN, vk::RIGHT_COMMAND, vk::RIGHT_CONTROL)] {
+                let held = self.pressed.get(&(win, true));
+                if matches!(held, Some(Emitted::Modifier { code }) if *code == command) {
+                    let guest = self.guest_ctrl;
+                    self.pressed.insert((win, true), Emitted::Modifier { code: control });
+                    self.release_if_unused(command, &mut out);
+                    if guest && !self.mac_mods.contains(&control) {
+                        self.mac_mods.push(control);
+                        self.virtual_mods.push(control);
+                    } else {
+                        self.press_mac_mod(control, &mut out);
+                    }
+                }
+            }
+        }
         // UTM and Windows may consume the Windows key before mstsc sees
         // it. Provide a guest-only chord which does not use that key.
         let plain_ctrl = self.win.ctrl() && !self.win.alt() && !self.win.shift()
@@ -457,7 +496,10 @@ impl KeyMapper {
         let desktop_chord = self.win.ctrl() && (self.win.lwin || self.win.rwin)
             && !self.win.alt() && !self.win.shift();
         let arrow_space = matches!(phys, (sc::LEFT | sc::RIGHT, true))
-            && (self.flags() == flags::CONTROL || desktop_chord);
+            && (self.flags() == flags::CONTROL || desktop_chord || (self.flags() == 0
+                && self.space_chain.is_some_and(|t| t.elapsed() < SPACE_CHAIN)));
+        let by_win = !self.guest_ctrl && !self.win.ctrl() && !self.win.alt() && !self.win.shift();
+        if !arrow_space { self.space_chain = None; }
         // Never turn a held desktop key into a plain arrow or F-key when
         // the modifier is released first, or change a held F-key into an arrow.
         let held_space = matches!(self.pressed.get(&phys), Some(Emitted::Key {
@@ -470,6 +512,11 @@ impl KeyMapper {
                 return out;
             }
             self.last_space = Some((code, std::time::Instant::now()));
+            // 넘기는 동안 이어지고, 멈추면 화살표는 다시 보통 화살표다.
+            if by_win && arrow_space {
+                self.space_chain = Some(std::time::Instant::now());
+                self.last_win_space = self.space_chain;
+            }
             let arrow = if matches!(code, sc::LEFT | 0x57) { vk::LEFT } else { vk::RIGHT };
             self.emit_key(phys, arrow, Some(flags::CONTROL), &mut out);
             return out;
@@ -847,6 +894,60 @@ mod tests {
             m.key(sc::C, false, false);
             assert!(m.key(win, true, false).is_empty());
             assert_eq!(m.flags(), 0);
+        }
+    }
+
+    /// mstsc는 Win을 누르고 있어도 첫 화살표 뒤에 Win을 뗐다고 보낸다 (실제 기록: Win 2번, 화살표 11번).
+    #[test]
+    fn arrows_keep_switching_spaces_after_an_early_win_release() {
+        let tap = |m: &mut KeyMapper, scan| { let a = keys(&m.key(scan, true, true)); m.key(scan, true, false); a };
+        let start = |m: &mut KeyMapper| {
+            m.key(sc::LWIN, true, true);
+            assert_eq!(keys(&m.key(sc::RIGHT, true, true)), [(vk::RIGHT, true, CONTROL)]);
+            m.key(sc::LWIN, true, false);
+            assert_eq!(keys(&m.key(sc::RIGHT, true, false)), [(vk::RIGHT, false, CONTROL)]);
+        };
+        let mut m = km();
+        start(&mut m);
+        for (scan, arrow) in [(sc::LEFT, vk::LEFT), (sc::RIGHT, vk::RIGHT), (sc::RIGHT, vk::RIGHT)] {
+            assert_eq!(tap(&mut m, scan), [(arrow, true, CONTROL)]);
+        }
+        // 다른 키나 클릭이 끼면, 또는 잠시 쉬면 보통 화살표다.
+        m.key(sc::C, false, true); m.key(sc::C, false, false);
+        assert_eq!(tap(&mut m, sc::LEFT), [(vk::LEFT, true, 0)]);
+        start(&mut m);
+        m.end_space_chain();
+        assert_eq!(tap(&mut m, sc::LEFT), [(vk::LEFT, true, 0)]);
+        start(&mut m);
+        m.space_chain = m.space_chain.map(|t| t - SPACE_CHAIN);
+        assert_eq!(tap(&mut m, sc::LEFT), [(vk::LEFT, true, 0)]);
+        // 처음부터 화살표만 누르면 전환하지 않는다.
+        assert_eq!(tap(&mut km(), sc::LEFT), [(vk::LEFT, true, 0)]);
+        assert_eq!(m.flags(), 0);
+    }
+
+    /// 터미널이 있는 화면으로 넘어간 뒤에도 Win+←/→가 계속 화면을 전환한다.
+    #[test]
+    fn win_arrows_switch_spaces_in_a_terminal_too() {
+        for win in [sc::LWIN, sc::RWIN] {
+            let mut m = km();
+            m.key(win, true, true);
+            assert_eq!(keys(&m.key(sc::RIGHT, true, true)), [(vk::RIGHT, true, CONTROL)]);
+            m.key(sc::RIGHT, true, false);
+            // 넘어간 화면의 맨 앞이 터미널: 누르고 있던 Win으로도, 다시 누른 Win으로도 된다.
+            m.set_terminal_mode(true);
+            for again in [false, true, true] {
+                if again { m.key(win, true, false); assert_eq!(m.flags(), 0); m.key(win, true, true); }
+                for (scan, arrow) in [(sc::LEFT, vk::LEFT), (sc::RIGHT, vk::RIGHT)] {
+                    assert_eq!(keys(&m.key(scan, true, true)), [(arrow, true, CONTROL)]);
+                    assert_eq!(keys(&m.key(scan, true, false)), [(arrow, false, CONTROL)]);
+                }
+            }
+            m.key(win, true, false);
+            assert_eq!(m.flags(), 0);
+            // 다른 단축키는 터미널에서 그대로 ⌘이다.
+            m.key(win, true, true);
+            assert_eq!(keys(&m.key(sc::C, false, true)), [(vk::ANSI_C, true, COMMAND)]);
         }
     }
 

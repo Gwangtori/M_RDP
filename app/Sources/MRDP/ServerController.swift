@@ -24,6 +24,8 @@ final class ServerController {
     private var systemSleepAssertion: IOPMAssertionID = 0
     private var displaySleepAssertion: IOPMAssertionID = 0
     private var userActivityAssertion: IOPMAssertionID = 0
+    /// 화면을 깨우고 결과를 기다리는 중
+    private var waking = false
     private var observers: [NSObjectProtocol] = []
 
     let port: UInt16 = 3389
@@ -40,6 +42,12 @@ final class ServerController {
     static var fillHeight: Bool {
         get { UserDefaults.standard.object(forKey: "fillHeight") as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: "fillHeight") }
+    }
+
+    /// 크게 움직이는 화면을 H.264 영상으로 보낸다. 받는 앱에 따라 화면이 잘못 나올 수 있어 기본은 꺼짐.
+    static var sendVideo: Bool {
+        get { UserDefaults.standard.object(forKey: "sendVideo") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "sendVideo"); mrdp_set_video(newValue) }
     }
 
     static var rightAltIsHangul: Bool {
@@ -78,7 +86,8 @@ final class ServerController {
     }
 
     private static var nextInputWarning: UInt64 = 0
-    private static let sequencer = InputSequencer(current: InputSourceSwitcher.currentSourceID)
+    private static let sequencer = InputSequencer(position: { SpacePosition.read() },
+                                                  current: InputSourceSwitcher.currentSourceID)
     private static var localGuest = false
 
     // A click on the local VM display is forwarded back to the same RDP
@@ -168,6 +177,7 @@ final class ServerController {
                                 let paste = mrdp_is_paste(ptr)
                                 let clipboard = ServerController.inputClipboard
                                 let kind = mrdp_input_kind(ptr)
+                                let step = mrdp_space_step(ptr)
                                 func valid() -> Bool {
                                     InputSequencer.accepts(kind, epoch: epoch, current: mrdp_input_epoch())
                                 }
@@ -182,7 +192,8 @@ final class ServerController {
                                 clipboard.deliver(paste: paste) { send in
                                     guard send, valid() else { mrdp_discard_keys(ptr); return }
                                     let pasteTarget = paste ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
-                                    ServerController.sequencer.submit(kind, paste: paste) { active in
+                                    ServerController.sequencer.submit(kind, paste: paste, step: step) { active in
+                                        if kind == 1 && !active { ServerController.log("Spaces shortcut skipped") }
                                         guard active, valid(),
                                               !paste || (pasteTarget != nil && pasteTarget == NSWorkspace.shared.frontmostApplication?.processIdentifier),
                                               let pid = ServerController.destination(ptr) else { mrdp_discard_keys(ptr); return }
@@ -243,6 +254,12 @@ final class ServerController {
                 if self?.state == .connected { self?.wakeDisplay() }
             }
             lid.start()
+            capturer.onStalled = { [weak self] rebuild in
+                guard let self, self.state == .connected else { return false }
+                let rebuilt = rebuild && self.lid.rebuild()
+                self.wakeDisplay()
+                return rebuilt
+            }
         } else {
             state = .error("서버를 시작하지 못했습니다. 로그를 확인하세요.")
         }
@@ -379,6 +396,10 @@ final class ServerController {
                                         queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.sendFrontmostApp() }
         })
+        observers.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil,
+                                        queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.state == .connected { self?.capturer.displayWoke() } }
+        })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -406,6 +427,7 @@ final class ServerController {
         pairs.withUnsafeBufferPointer { mrdp_set_display_modes($0.baseAddress, pairs.count / 2) }
         mrdp_set_match_display_mode(Self.matchResolution)
         mrdp_set_fill_height(Self.fillHeight)
+        mrdp_set_video(Self.sendVideo)
         mrdp_set_allow_external(Self.allowExternal)
     }
 
@@ -449,6 +471,8 @@ final class ServerController {
     /// 꺼진 화면을 깨운다. 잠자기 방지는 켜진 화면이 꺼지지 않게만 하고, 꺼진 화면은 켜지 않는다.
     /// 화면이 꺼져 있으면 (덮개를 닫아 만든 가상 화면도) 캡처가 한 장도 오지 않는다.
     private func wakeDisplay(attempt: Int = 1) {
+        if attempt == 1 && waking { return }
+        waking = false
         let asleep = Self.displayAsleep
         if attempt > 1 && !asleep {
             Self.log("화면 깨움: 성공")
@@ -462,8 +486,10 @@ final class ServerController {
                                                   &userActivityAssertion)
         guard asleep || rc != kIOReturnSuccess else { return }
         if attempt == 1 { Self.log("화면이 꺼져 있어 깨움 (결과 \(rc), 덮개 \(LidWatcher.lidClosed ? "닫힘" : "열림"))") }
+        waking = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, self.state == .connected else { return }
+            guard let self else { return }
+            guard self.state == .connected else { self.waking = false; return }
             self.wakeDisplay(attempt: attempt + 1)
         }
     }

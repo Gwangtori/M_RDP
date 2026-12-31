@@ -413,3 +413,13 @@ fn remote_events_use_their_own_state_table() {
     ).unwrap();
     assert_ne!(remote, other.get_integer_value_field(field));
 }
+
+/// 원격의 가로 스크롤이 가로축으로만, 받은 양 그대로 들어가는지 (Quartz는 왼쪽이 양수)
+#[test]
+fn sideways_scroll_uses_only_the_horizontal_axis() {
+    // kCGScrollWheelEventPointDeltaAxis1, 2
+    for x in [-120, -7, 9, 120] {
+        let ev = CGEvent::new_scroll_event(source().unwrap(), ScrollEventUnit::PIXEL, 2, 0, x, 0).unwrap();
+        assert_eq!((ev.get_integer_value_field(96), ev.get_integer_value_field(97)), (0, i64::from(x)));
+    }
+}

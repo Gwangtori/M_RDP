@@ -92,6 +92,8 @@ fn test_cursor() -> Cursor {
 thread_local! {
     /// 이 스레드에서 다음에 띄우는 서버에 붙일 클립보드
     static CLIPBOARD: std::cell::Cell<Option<Arc<mrdp_core::clipboard::ClipboardHub>>> = const { std::cell::Cell::new(None) };
+    /// 다음에 접속하는 클라이언트가 그래픽 채널을 쓴다고 알린다. 안쪽이 `None`이면 알리기만 하고 열지 않는다.
+    static CLIENT_GFX: std::cell::Cell<Option<Option<LateGfx>>> = const { std::cell::Cell::new(None) };
     /// 이 스레드에서 다음에 접속하는 클라이언트의 클립보드
     static CLIENT_CLIP: std::cell::Cell<Option<Arc<Mutex<ClientClip>>>> = const { std::cell::Cell::new(None) };
 }
@@ -179,7 +181,45 @@ fn start_with_store(port: u16, recorder: impl RdpServerInputHandler + 'static, f
     rx.recv_timeout(Duration::from_secs(2)).expect("event sender")
 }
 
-type Upgraded = ironrdp_blocking::Framed<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
+type Upgraded = ironrdp_blocking::Framed<Tls>;
+
+/// 시험용 클라이언트는 그래픽 채널을 쓴다고 알리지 않는다. mstsc처럼 알리게 하려면 (`announce`)
+/// 접속 요청의 Client Core Data에서 earlyCapabilityFlags에 표시를 넣는다.
+struct Tls {
+    inner: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    announce: bool,
+    /// 서버가 알린 입력 기능 (TS_INPUT_CAPABILITYSET의 inputFlags)
+    input_flags: Option<u16>,
+}
+impl std::io::Read for Tls {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.input_flags.is_none() {
+            // 종류 13, 길이 88
+            self.input_flags = buf[..n].windows(6).find(|w| w.starts_with(&[13, 0, 88, 0]))
+                .map(|w| u16::from_le_bytes([w[4], w[5]]));
+        }
+        Ok(n)
+    }
+}
+impl std::io::Write for Tls {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.announce {
+            const FLAGS: usize = 144;
+            let core = (0..buf.len().saturating_sub(FLAGS + 2)).find(|&i| buf[i..].starts_with(&[0x01, 0xC0])
+                && (FLAGS + 2..=300).contains(&usize::from(u16::from_le_bytes([buf[i + 2], buf[i + 3]]))));
+            if let Some(i) = core {
+                self.announce = false;
+                let mut changed = buf.to_vec();
+                changed[i + FLAGS + 1] |= 0x01; // SUPPORT_DYN_VC_GFX_PROTOCOL = 0x0100
+                self.inner.write_all(&changed)?;
+                return Ok(buf.len());
+            }
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
 
 fn client_config(username: &str, password: &str, codecs: &[&str], size: (u16, u16)) -> connector::Config {
     client_config_with(username, password, ironrdp::pdu::rdp::capability_sets::client_codecs_capabilities(codecs).unwrap(), size)
@@ -246,6 +286,12 @@ fn connect_config(port: u16, config: connector::Config) -> anyhow::Result<(Conne
     if let Some(state) = CLIENT_CLIP.take() {
         connector.attach_static_channel(ironrdp_cliprdr::CliprdrClient::new(Box::new(ClientClipBackend(state))));
     }
+    let gfx = CLIENT_GFX.take();
+    let announce = gfx.is_some();
+    if let Some(gfx) = gfx {
+        let dvc = ironrdp_dvc::DrdynvcClient::new();
+        connector.attach_static_channel(match gfx { Some(gfx) => dvc.with_dynamic_channel(gfx), None => dvc });
+    }
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector)?;
     let stream = framed.into_inner_no_leftover();
 
@@ -266,7 +312,7 @@ fn connect_config(port: u16, config: connector::Config) -> anyhow::Result<(Conne
     };
 
     let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
-    let mut framed = ironrdp_blocking::Framed::new(tls);
+    let mut framed = ironrdp_blocking::Framed::new(Tls { inner: tls, announce, input_flags: None });
     let mut net = sspi::network_client::reqwest_network_client::ReqwestNetworkClient;
     let result = ironrdp_blocking::connect_finalize(
         upgraded,
@@ -280,9 +326,17 @@ fn connect_config(port: u16, config: connector::Config) -> anyhow::Result<(Conne
     Ok((result, framed))
 }
 
-fn stage(r: &ConnectionResult) -> ActiveStage {
+fn stage(r: &ConnectionResult) -> ActiveStage { stage_from(r, Default::default()) }
+
+/// 접속할 때 붙인 채널까지 처리한다.
+fn stage_with_channels(r: &mut ConnectionResult) -> ActiveStage {
+    let channels = std::mem::take(&mut r.static_channels);
+    stage_from(r, channels)
+}
+
+fn stage_from(r: &ConnectionResult, static_channels: ironrdp_svc::StaticChannelSet) -> ActiveStage {
     ActiveStageBuilder {
-        static_channels: Default::default(),
+        static_channels,
         user_channel_id: r.user_channel_id,
         io_channel_id: r.io_channel_id,
         message_channel_id: r.message_channel_id,
@@ -723,6 +777,115 @@ fn check_nsc_size(recovery: bool, width: u16, height: u16, request: (u16, u16), 
     } else {
         assert!(nsc_bytes < w * h, "압축이 안 됨: {nsc_bytes} 바이트");
     }
+}
+
+/// 늦게 열리는 그래픽 채널
+struct LateGfx { inner: ironrdp_egfx::client::GraphicsPipelineClient, delay: Duration }
+struct GfxFrames(Arc<Mutex<Option<Instant>>>);
+impl ironrdp_egfx::client::GraphicsPipelineHandler for GfxFrames {
+    fn on_frame_complete(&mut self, _: u32) { self.0.lock().unwrap().get_or_insert_with(Instant::now); }
+}
+ironrdp_core::impl_as_any!(LateGfx);
+impl ironrdp_dvc::DvcClientProcessor for LateGfx {}
+impl ironrdp_dvc::DvcProcessor for LateGfx {
+    fn channel_name(&self) -> &str { self.inner.channel_name() }
+    fn start(&mut self, id: u32) -> ironrdp_pdu::PduResult<Vec<ironrdp_dvc::DvcMessage>> {
+        std::thread::sleep(self.delay);
+        self.inner.start(id)
+    }
+    fn process(&mut self, id: u32, payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<ironrdp_dvc::DvcMessage>> {
+        self.inner.process(id, payload)
+    }
+}
+
+fn plain_recorder() -> Recorder {
+    Recorder { mapper: Arc::new(Mutex::new(KeyMapper::new(Config::default()))), actions: Default::default() }
+}
+
+/// 옛 방식 화면이 먼저 나가면 mstsc 창이 검게 남는 일이 있었다. 채널이 늦게 열려도 기다려야 한다.
+#[test]
+fn a_late_graphics_channel_gets_the_first_frame() {
+    let port = free_port();
+    // 화면이 멈춰 있어도 (새 프레임이 없어도) 들고 있던 화면이 나가야 한다.
+    start_with_frame(port, plain_recorder(), test_frame(), false);
+    let first = Arc::new(Mutex::new(None));
+    let inner = ironrdp_egfx::client::GraphicsPipelineClient::new(Box::new(GfxFrames(Arc::clone(&first))), None);
+    CLIENT_GFX.set(Some(Some(LateGfx { inner, delay: Duration::from_millis(1000) })));
+    let (mut r, mut framed) = connect(port, USER, PASS, MSTSC_RFX).expect("접속");
+    let mut stage = stage_with_channels(&mut r);
+    let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+    let start = Instant::now();
+    while first.lock().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_millis(2800), "그래픽 채널로 화면이 안 옴");
+        let Ok((action, payload)) = framed.read_pdu() else { continue };
+        for out in stage.process(&mut image, action, &payload).expect("process") {
+            match out {
+                ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).unwrap(),
+                ActiveStageOutput::GraphicsUpdate(r) => panic!("옛 방식 화면이 먼저 옴: {r:?}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(start.elapsed() >= Duration::from_millis(900), "채널이 늦게 열리지 않아 시험이 되지 않음");
+}
+
+/// 화면 전체가 계속 바뀌어도, 어느 방식이든 1초에 30Mbps를 넘지 않는다. 한도 가까이는 쓴다.
+#[test]
+fn the_screen_never_uses_more_than_30_mbps() {
+    for graphics in [true, false] {
+        let port = free_port();
+        let store = Arc::new(FrameStore::default());
+        let noise = |mut seed: u32| {
+            let mut frame = test_frame();
+            frame.data = (0..frame.data.len()).map(|_| {
+                seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                (seed >> 24) as u8
+            }).collect::<Vec<u8>>().into();
+            frame
+        };
+        let frames = [noise(1), noise(2), noise(3)];
+        start_with_store(port, plain_recorder(), frames[0].clone(), false, DesktopSize { width: W, height: H }, Arc::clone(&store));
+        let first = Arc::new(Mutex::new(None));
+        if graphics {
+            let inner = ironrdp_egfx::client::GraphicsPipelineClient::new(Box::new(GfxFrames(Arc::clone(&first))), None);
+            CLIENT_GFX.set(Some(Some(LateGfx { inner, delay: Duration::ZERO })));
+        }
+        let (mut r, mut framed) = connect(port, USER, PASS, MSTSC_RFX).expect("접속");
+        std::thread::spawn(move || for n in 0..360 {
+            store.push_frame(frames[n % 3].clone());
+            std::thread::sleep(Duration::from_millis(16));
+        });
+        let mut stage = stage_with_channels(&mut r);
+        let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+        let start = Instant::now();
+        let mut got = Vec::new();
+        while start.elapsed() < Duration::from_secs(5) {
+            let Ok((action, payload)) = framed.read_pdu() else { continue };
+            got.push((start.elapsed().as_secs_f64(), payload.len()));
+            for out in stage.process(&mut image, action, &payload).expect("process") {
+                if let ActiveStageOutput::ResponseFrame(f) = out { framed.write_all(&f).unwrap(); }
+            }
+        }
+        let peak = got.iter().map(|&(from, _)| got.iter().filter(|g| g.0 >= from && g.0 < from + 1.0).map(|g| g.1).sum::<usize>())
+            .max().unwrap() as f64 * 8.0 / 1e6;
+        println!("그래픽 채널 {graphics}: 1초 최고 {peak:.1}Mbps, 모두 {:.1}MB", got.iter().map(|g| g.1).sum::<usize>() as f64 / 1e6);
+        assert_eq!(first.lock().unwrap().is_some(), graphics);
+        assert!((15.0..=30.0).contains(&peak), "{peak}");
+    }
+}
+
+/// 쓴다고 알려 놓고 채널을 열지 않아도 검은 화면으로 남지 않는다.
+#[test]
+fn a_missing_graphics_channel_falls_back() {
+    let port = free_port();
+    start_with_frame(port, plain_recorder(), test_frame(), false);
+    CLIENT_GFX.set(Some(None));
+    let start = Instant::now();
+    let (mut r, mut framed) = connect(port, USER, PASS, MSTSC_RFX).expect("접속");
+    let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+    assert!(wait_for_image(&mut stage_with_channels(&mut r), &mut framed, &mut image), "화면이 끝내 안 옴");
+    let took = start.elapsed();
+    assert!((2900..6000).contains(&took.as_millis()), "{took:?}");
 }
 
 #[test]
@@ -1256,7 +1419,7 @@ fn input_to_decoded_pixels() {
     let mut config = client_config(USER, PASS, MSTSC_RFX, (width, height));
     config.desktop_scale_factor = 125;
     let (r, mut f) = connect_config(port, config).unwrap();
-    f.get_inner_mut().0.sock.set_nodelay(true).unwrap();
+    f.get_inner_mut().0.inner.sock.set_nodelay(true).unwrap();
     let mut st = stage(&r);
     let mut img = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, width, height);
     let click = |flags| FastPathInputEvent::MouseEvent(MousePdu {
@@ -1324,7 +1487,7 @@ fn input_burst_order_and_latency() {
     let mut st = stage(&res);
     let mut img = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
     assert!(wait_for_image(&mut st, &mut framed, &mut img));
-    framed.get_inner_mut().0.sock.set_nodelay(true).unwrap();
+    framed.get_inner_mut().0.inner.sock.set_nodelay(true).unwrap();
     let mut delays = Vec::new();
     for x in 1..=100 {
         let mouse = |flags, pos| FastPathInputEvent::MouseEvent(MousePdu {
@@ -1607,7 +1770,7 @@ fn screen_keeps_updating_while_large_image_is_pasted() {
         pointer_software_rendering: result.pointer_software_rendering,
     }.build();
     let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
-    // 30ms마다 화면이 바뀐다.
+    // 30ms마다 화면 위쪽이 바뀐다. 전체를 바꾸면 이 클라이언트는 압축을 못 해 화면 전송 한도(30Mbps)에 먼저 걸린다.
     let feeding = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let on = Arc::clone(&feeding);
     let feeder = std::thread::spawn(move || {
@@ -1615,7 +1778,9 @@ fn screen_keeps_updating_while_large_image_is_pasted() {
         while on.load(std::sync::atomic::Ordering::Relaxed) {
             n = n.wrapping_add(16);
             let mut f = test_frame();
-            f.data = Bytes::from(vec![n; f.data.len()]);
+            let mut data = f.data.to_vec();
+            data[..usize::from(W) * 4 * 16].fill(n);
+            f.data = data.into();
             store.push_frame(f);
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -1624,7 +1789,8 @@ fn screen_keeps_updating_while_large_image_is_pasted() {
     let (mut asked, mut clip_bytes, mut updates, mut frames_at_start) = (false, 0usize, 0usize, 0usize);
     let mut longest_gap = 0usize;
     let mut last_update_at = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(40);
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(40);
     while clip.lock().unwrap().data.is_none() {
         assert!(Instant::now() < deadline, "그림이 다 오지 않음: {clip_bytes}바이트");
         let (action, payload) = framed.read_pdu().expect("read");
@@ -1647,7 +1813,8 @@ fn screen_keeps_updating_while_large_image_is_pasted() {
         }
         let (list, paste) = {
             let mut c = clip.lock().unwrap();
-            (std::mem::take(&mut c.wants_list), c.offered && !asked)
+            // 접속 직후에는 전체 화면을 여러 번 다시 보내느라 한도에 걸린다. 그 뒤에 붙여넣는다.
+            (std::mem::take(&mut c.wants_list), c.offered && !asked && began.elapsed() > Duration::from_secs(7))
         };
         if list || paste {
             let c = st.get_svc_processor_mut::<CliprdrClient>().unwrap();
@@ -1663,4 +1830,44 @@ fn screen_keeps_updating_while_large_image_is_pasted() {
     eprintln!("붙여넣는 동안 화면 갱신 {during}번, 가장 긴 공백 {longest_gap}바이트");
     assert!(clip.lock().unwrap().data.as_deref() == Some(&dib[..]), "받은 그림이 다름");
     assert!(during >= 5 && longest_gap < 8_000_000, "붙여넣는 동안 화면이 멈춤: {during}번, 공백 {longest_gap}");
+}
+
+/// 트랙패드의 가로 스크롤: Windows가 보내는 모양 그대로 보내 방향과 크기를 확인한다.
+#[test]
+fn trackpad_sideways_scroll_reaches_the_handler() {
+    use ironrdp_pdu::input::{mouse::PointerFlags as F, MousePdu};
+    #[derive(Clone, Default)]
+    struct Wheel(Arc<Mutex<Vec<(i32, i32)>>>);
+    impl RdpServerInputHandler for Wheel {
+        fn keyboard(&mut self, _: KeyboardEvent) {}
+        fn mouse(&mut self, event: MouseEvent) {
+            match event {
+                MouseEvent::Scroll { x, y } => self.0.lock().unwrap().push((x, y)),
+                MouseEvent::VerticalScroll { value } => self.0.lock().unwrap().push((0, value.into())),
+                _ => {}
+            }
+        }
+    }
+    let port = free_port();
+    let wheel = Wheel::default();
+    start_with_hint(port, wheel.clone(), test_frame(), true, DesktopSize { width: W, height: H });
+    let (result, mut framed) = connect(port, USER, PASS, MSTSC_RFX).expect("접속");
+    // INPUT_FLAG_MOUSE_HWHEEL: 이 표시가 없으면 Windows는 가로 스크롤을 아예 보내지 않는다.
+    let advertised = framed.get_inner_mut().0.input_flags.expect("입력 기능을 받지 못함");
+    assert_ne!(advertised & 0x0100, 0, "{advertised:#x}");
+    let mut st = stage(&result);
+    let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, W, H);
+    assert!(wait_for_image(&mut st, &mut framed, &mut image));
+    let events: Vec<_> = [(F::HORIZONTAL_WHEEL, 120), (F::HORIZONTAL_WHEEL, 5), (F::HORIZONTAL_WHEEL, -3), (F::HORIZONTAL_WHEEL, -120), (F::VERTICAL_WHEEL, -120)]
+        .into_iter().map(|(flags, n)| FastPathInputEvent::MouseEvent(MousePdu { flags, number_of_wheel_rotation_units: n, x_position: 50, y_position: 75 })).collect();
+    for out in st.process_fastpath_input(&mut image, &events).unwrap() {
+        if let ActiveStageOutput::ResponseFrame(f) = out { framed.write_all(&f).unwrap(); }
+    }
+    framed.get_inner_mut().0.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wheel.0.lock().unwrap().len() < 5 {
+        assert!(Instant::now() < deadline, "{:?}", wheel.0.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*wheel.0.lock().unwrap(), [(-120, 0), (-5, 0), (3, 0), (120, 0), (0, -120)]);
 }

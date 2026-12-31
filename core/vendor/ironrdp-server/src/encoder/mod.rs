@@ -114,6 +114,8 @@ pub(crate) struct UpdateEncoder {
     frame_markers: bool,
     pub(crate) frame_id: u32,
     pub(crate) sliding: bool,
+    #[cfg(feature = "egfx")]
+    pub(crate) motion: desktop::Motion,
     bitmap_updater: Option<BitmapUpdater>,
     /// Negotiated MultifragmentUpdate reassembly buffer size. Used to split
     /// oversized bitmaps into strips that fit within the limit when sent as
@@ -188,6 +190,8 @@ impl UpdateEncoder {
             frame_markers: surface_flags.contains(CmdFlags::FRAME_MARKER),
             frame_id: 0,
             sliding: false,
+            #[cfg(feature = "egfx")]
+            motion: Default::default(),
             bitmap_updater: Some(bitmap_updater),
             motion_limit,
             max_request_size: usize::try_from(max_request_size).context("max_request_size")?,
@@ -983,7 +987,7 @@ mod snapshot_tests {
         let mut codecs = UpdateEncoderCodecs::new();
         codecs.set_nscodec(Some((1, 1)));
         let mut encoder = UpdateEncoder::new(size, CmdFlags::SET_SURFACE_BITS, codecs, 262144).unwrap();
-        let frame = |color| BitmapUpdate {
+        let frame = |color| BitmapUpdate { tiles: None,
             x: 0, y: 0, width: size.width.try_into().unwrap(), height: size.height.try_into().unwrap(),
             format: PixelFormat::BgrA32, stride: 4096usize.try_into().unwrap(),
             data: vec![color; 4096 * 512].into(),

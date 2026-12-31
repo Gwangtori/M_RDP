@@ -29,11 +29,13 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Security"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("SystemConfiguration"),
+                .linkedFramework("VideoToolbox"),
                 .unsafeFlags(["-Xlinker", "-dead_strip"]),
             ]
         ),

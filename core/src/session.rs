@@ -110,6 +110,12 @@ struct InputCounts {
     horizontal_down: u64,
     horizontal_up: u64,
     space_chords: u64,
+    /// Win을 누른 채 화살표를 눌렀지만 화면 전환이 아닌 것 (되풀이 포함)
+    win_arrow_other: u64,
+    /// 전환한 지 5초 안에 눌렀지만 보통 화살표로 나간 것. Win을 누르고 있었다면 놓친 전환이다.
+    arrow_after_space: u64,
+    win_down: u64,
+    win_up: u64,
     repaired_edits: u64,
     ctrl_down: u64,
     ctrl_up: u64,
@@ -119,6 +125,7 @@ struct InputCounts {
     button_down: u64,
     button_up: u64,
     wheel: u64,
+    wheel_sideways: u64,
     dispatched: u64,
     handled: u64,
 }
@@ -384,6 +391,7 @@ impl Session {
 
     pub fn on_disconnected(self: &Arc<Self>) {
         info!("client disconnected");
+        ironrdp_server::video_session_ended();
         {
             let mut i = self.lock();
             i.generation = i.generation.wrapping_add(1);
@@ -546,7 +554,20 @@ impl RdpServerInputHandler for InputHandler {
             if flags & crate::keymap::flags::COMMAND != 0)) {
             s.lock().counts.command_chords += 1;
         }
-        if matches!(actions.as_slice(), [Action::Key { code: 123 | 124, down: true, flags: crate::keymap::flags::CONTROL }]) {
+        // 화면 전환은 화살표 하나만 든 묶음으로 알아본다. 앞에 붙은 수정자 변경은 먼저 따로 보낸다.
+        let mut actions = actions;
+        if actions.len() > 1 && crate::is_space_chord(&actions[actions.len()-1..]) {
+            let chord = actions.split_off(actions.len()-1);
+            s.dispatch_keys(std::mem::replace(&mut actions, chord));
+        }
+        if matches!(event, KeyboardEvent::Pressed { code: 0x4b | 0x4d, extended: true }) && !crate::is_space_chord(&actions) {
+            let mut i = s.lock();
+            if i.mapper.win_held() { i.counts.win_arrow_other += 1; }
+            else if i.mapper.recently_switched() { i.counts.arrow_after_space += 1; }
+        }
+        if let KeyboardEvent::Pressed { code: 0x5b | 0x5c, extended: true } = event { s.lock().counts.win_down += 1; }
+        if let KeyboardEvent::Released { code: 0x5b | 0x5c, extended: true } = event { s.lock().counts.win_up += 1; }
+        if crate::is_space_chord(&actions) {
             s.lock().counts.space_chords += 1;
             s.watch_guest_space();
         }
@@ -565,9 +586,13 @@ impl RdpServerInputHandler for InputHandler {
             i.counts.dispatched += 1;
             match event {
                 MouseEvent::Move { .. } | MouseEvent::RelMove { .. } => i.counts.pointer_moves += 1,
+                MouseEvent::Scroll { x, .. } if x != 0 => i.counts.wheel_sideways += 1,
                 MouseEvent::VerticalScroll { .. } | MouseEvent::Scroll { .. } => i.counts.wheel += 1,
                 MouseEvent::LeftPressed | MouseEvent::RightPressed | MouseEvent::MiddlePressed
-                    | MouseEvent::Button4Pressed | MouseEvent::Button5Pressed => i.counts.button_down += 1,
+                    | MouseEvent::Button4Pressed | MouseEvent::Button5Pressed => {
+                    i.counts.button_down += 1;
+                    i.mapper.end_space_chain();
+                }
                 _ => i.counts.button_up += 1,
             }
             let stale = i.resume_input(Instant::now());

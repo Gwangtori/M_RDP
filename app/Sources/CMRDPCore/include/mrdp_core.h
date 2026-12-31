@@ -46,11 +46,15 @@ void mrdp_clipboard_set_local(const char *text, const uint8_t *dib, size_t len);
 void mrdp_set_display_modes(const uint32_t *pairs, size_t count);
 void mrdp_set_match_display_mode(bool on);
 void mrdp_set_fill_height(bool on);
+/* 크게 움직이는 화면을 H.264로 보낼지 (켜면 다음 접속부터) */
+void mrdp_set_video(bool on);
 void mrdp_wanted_mode(uint32_t *width, uint32_t *height);
 
 /* 클립보드 동기화 */
 void mrdp_set_clipboard_sync(bool on);
 uint64_t mrdp_clipboard_epoch(void);
+bool mrdp_clipboard_remote_owned(void); /* Windows가 마지막으로 복사함 */
+bool mrdp_clipboard_expecting(void);    /* Windows가 복사한 내용이 오는 중 */
 uint32_t mrdp_active_ipv4(void);
 /* 외부(공인 IP) 접속 허용. 기본 꺼짐 */
 void mrdp_set_allow_external(bool on);
@@ -65,12 +69,20 @@ void mrdp_set_guest_ctrl(bool enabled);
 void mrdp_post_keys(void *batch, int32_t guest_pid);
 // 0 normal, 1 Control+horizontal arrow, 2 reset, 3 key release
 int32_t mrdp_input_kind(const void *batch);
+// -1 / 1 Space to the left / right, 2 modifiers or pointer motion only, 0 anything else
+int32_t mrdp_space_step(const void *batch);
 bool mrdp_is_paste(const void *batch);
 bool mrdp_is_copy_or_cut(const void *batch);
 void mrdp_discard_keys(void *batch);
 void mrdp_refresh_screen(void);
 void mrdp_set_credentials(const char *username, const char *password);
 void mrdp_push_frame(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t stride);
+/* 복사하지 않고 넘긴다. 다 쓰면 release(owner)를 한 번 부른다 (다른 스레드일 수 있다).
+   그때까지 bgra의 내용이 바뀌면 안 된다. */
+void mrdp_push_shared_frame(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t stride,
+                            void *owner, void (*release)(void *owner),
+                            /* 바로 앞에 넘긴 화면과 다른 64×64 타일이 0이 아닌 값. 모르면 NULL */
+                            const uint8_t *changed, size_t changed_len);
 void mrdp_set_desktop_size(uint32_t width, uint32_t height);
 
 /* 화면 배율 (Retina = 2.0) */

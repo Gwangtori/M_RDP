@@ -184,13 +184,14 @@ pub async fn run(server: &mut RdpServer, listener: TcpListener, stop: Arc<Notify
                     attempts.pending += 1;
                     let _ = stream.set_nodelay(true);
                     let _ = socket2::SockRef::from(&stream).set_send_buffer_size(256 * 1024);
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
                     let gate = gate.clone();
                     candidates.push(async move {
                         let auth = tokio::time::timeout(Duration::from_secs(90), gate.authenticate(stream)).await;
-                        (peer, auth)
+                        (peer, fd, auth)
                     });
                 }
-                Some((peer, result)) = candidates.next(), if !candidates.is_empty() => {
+                Some((peer, fd, result)) = candidates.next(), if !candidates.is_empty() => {
                     let a = peers.entry(peer_key(peer.ip())).or_default();
                     a.pending -= 1;
                     let now = Instant::now();
@@ -199,6 +200,7 @@ pub async fn run(server: &mut RdpServer, listener: TcpListener, stop: Arc<Notify
                         Ok(Ok(c)) if a.until.is_none() => {
                             a.failures.clear();
                             info!(%peer, "NLA 인증 성공");
+                            tokio::spawn(crate::link::watch(fd, peer));
                             let ip = match peer.ip() {
                                 IpAddr::V4(addr) => u32::from(addr),
                                 IpAddr::V6(_) => 0,

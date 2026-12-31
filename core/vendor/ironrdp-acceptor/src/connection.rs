@@ -31,6 +31,7 @@ pub struct Acceptor {
     user_channel_id: u16,
     message_channel_id: Option<u16>,
     network_detection: bool,
+    graphics_pipeline: bool,
     desktop_size: DesktopSize,
     keyboard_layout: u32,
     server_capabilities: Vec<CapabilitySet>,
@@ -91,6 +92,8 @@ pub struct AcceptorResult {
     /// channel. `None` when the client did not request it.
     pub message_channel_id: Option<u16>,
     pub network_detection: bool,
+    /// M_RDP patch: 클라이언트가 그래픽 채널(RDPGFX)을 쓰겠다고 알렸다.
+    pub graphics_pipeline: bool,
     pub reactivation: bool,
     /// Keyboard layout identifier (KLID) announced by the client in its GCC
     /// Client Core Data (section 2.2.1.3.2, `keyboardLayout`).
@@ -125,6 +128,7 @@ impl Acceptor {
             io_channel_id: IO_CHANNEL_ID,
             message_channel_id: None,
             network_detection: false,
+            graphics_pipeline: false,
             desktop_size,
             keyboard_layout: 0,
             server_capabilities: capabilities,
@@ -198,6 +202,7 @@ impl Acceptor {
             io_channel_id: consumed.io_channel_id,
             message_channel_id: consumed.message_channel_id,
             network_detection: consumed.network_detection,
+            graphics_pipeline: consumed.graphics_pipeline,
             desktop_size,
             keyboard_layout: consumed.keyboard_layout,
             server_capabilities: consumed.server_capabilities,
@@ -262,6 +267,7 @@ impl Acceptor {
                 io_channel_id: self.io_channel_id,
                 message_channel_id: self.message_channel_id,
                 network_detection: self.network_detection,
+                graphics_pipeline: self.graphics_pipeline,
                 keyboard_layout: self.keyboard_layout,
                 reactivation: self.reactivation,
                 credentials: self.received_credentials.take(),
@@ -527,6 +533,8 @@ impl Sequence for Acceptor {
                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
                 self.network_detection = client_wants_message_channel && early_capability
                     .is_some_and(|c| c.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT));
+                self.graphics_pipeline = early_capability
+                    .is_some_and(|c| c.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL));
                 self.keyboard_layout = gcc_blocks.core.keyboard_layout;
 
                 // Adopt the client's requested desktop size (from its Client

@@ -167,6 +167,9 @@ optional = true
 version = "7.2"
 optional = true
 
+[target.'cfg(target_os = "macos")'.dependencies.core-foundation]
+version = "0.10"
+
 [dev-dependencies.tokio]
 version = "1"
 features = ["sync"]

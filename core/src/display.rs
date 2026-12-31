@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ironrdp_server::{
-    BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, RGBAPointer, RdpServerDisplay, RdpServerDisplayUpdates,
+    BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, RGBAPointer, RdpServerDisplay, RdpServerDisplayUpdates, Tiles,
 };
 use tokio::sync::Notify;
 
@@ -23,6 +23,9 @@ pub struct Frame {
     /// BGRA (B, G, R, A 순서)
     pub data: Bytes,
 }
+
+/// 타일 한 변. 인코더(desktop_diff)와 앱(DesktopResampler)이 같은 크기를 쓴다.
+const TILE: usize = 64;
 
 #[derive(Clone)]
 pub struct Cursor {
@@ -38,8 +41,12 @@ pub struct Cursor {
 struct State {
     frame: Option<Frame>,
     frame_seq: u64,
+    /// 타일마다 마지막으로 바뀐 frame_seq. 앞 화면과의 차이를 모르면 None
+    changed: Option<Vec<u64>>,
     cursor: Option<Cursor>,
     cursor_seq: u64,
+    /// 연결이 끝났다. 다음 연결까지 들어오는 화면은 버린다.
+    closed: bool,
 }
 
 /// 최신 화면과 커서를 보관한다. 캡처 쪽과 RDP 연결 쪽이 공유한다.
@@ -49,6 +56,8 @@ pub struct FrameStore {
     notify: Notify,
     /// 캡처가 아직 시작되지 않았을 때 알려 줄 화면 크기 (Swift가 미리 알려 줌, 포인트)
     size_hint: Mutex<Option<DesktopSize>>,
+    /// 클라이언트가 화면을 보내지 말라고 했다 (mstsc 창 최소화). 서버와 함께 쓴다.
+    pub suppressed: Arc<std::sync::atomic::AtomicBool>,
     /// 접속한 클라이언트 창 크기
     client_size: Mutex<Option<DesktopSize>>,
     /// 화면 배율 (Retina = 2)
@@ -219,13 +228,37 @@ impl FrameStore {
     pub fn clear_frame(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.frame = None;
+        s.changed = None;
+        s.closed = true;
+    }
+
+    /// 새 연결이 시작됐다. 앱은 접속할 때마다 캡처를 새로 시작하므로 첫 화면이 곧 들어온다.
+    fn open(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
     }
 
     pub fn push_frame(&self, frame: Frame) {
+        self.push_changed(frame, None);
+    }
+
+    /// `changed`: 바로 앞에 넣은 화면과 다른 64×64 타일이 0이 아닌 값 (왼쪽 위부터 가로로). 모르면 None
+    pub fn push_changed(&self, frame: Frame, changed: Option<&[u8]>) {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.frame = Some(frame);
+            // 연결이 끝난 뒤 캡처가 멈추기 전에 들어온 화면이다. 두면 다음 연결의 첫 화면으로 나간다.
+            if s.closed { return; }
             s.frame_seq += 1;
+            let seq = s.frame_seq;
+            let tiles = usize::from(frame.width).div_ceil(TILE) * usize::from(frame.height).div_ceil(TILE);
+            let same_size = s.frame.as_ref().is_some_and(|f| f.width == frame.width && f.height == frame.height);
+            s.changed = changed.filter(|c| c.len() == tiles).map(|c| match s.changed.take() {
+                Some(mut old) if same_size => {
+                    old.iter_mut().zip(c).filter(|(_, c)| **c != 0).for_each(|(old, _)| *old = seq);
+                    old
+                }
+                _ => vec![seq; tiles],
+            });
+            s.frame = Some(frame);
         }
         self.notify.notify_one();
     }
@@ -290,6 +323,7 @@ impl RdpServerDisplay for Display {
     }
 
     async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
+        self.store.open();
         self.session.on_connected();
         let size = self.store.output().map(|l| l.size).or_else(|| self.store.current_size()).unwrap_or(DEFAULT_SIZE);
         let mut pending = VecDeque::new();
@@ -351,6 +385,12 @@ impl RdpServerDisplayUpdates for Updates {
                 tracing::trace!(update = ?std::mem::discriminant(&u), "display update");
                 return Ok(Some(u));
             }
+            // 최소화된 동안에는 비교·압축·전송을 하지 않는다. 프레임은 가져오지 않은 채 두므로,
+            // 다시 열면 그사이 화면이 멈춰 있었어도 가장 최근 화면이 나간다.
+            if self.store.suppressed.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
             let layout = self.store.output();
             let mut moved = false;
             let mut pan_enabled = false;
@@ -369,7 +409,7 @@ impl RdpServerDisplayUpdates for Updates {
                     }
                 }
             }
-            let (frame, cursor) = {
+            let (frame, mut tiles, cursor) = {
                 let s = self.store.state.lock().unwrap_or_else(|e| e.into_inner());
                 let cursor = if self.send_cursor_shape && s.cursor_seq != self.cursor_seq {
                     self.cursor_seq = s.cursor_seq;
@@ -377,13 +417,13 @@ impl RdpServerDisplayUpdates for Updates {
                 } else {
                     None
                 };
-                let frame = if moved || s.frame_seq != self.frame_seq {
+                let (frame, tiles) = if moved || s.frame_seq != self.frame_seq {
                     self.frame_seq = s.frame_seq;
-                    s.frame.clone()
+                    (s.frame.clone(), s.changed.as_ref().map(|c| Tiles { seq: s.frame_seq, changed: c[..].into() }))
                 } else {
-                    None
+                    (None, None)
                 };
-                (frame, cursor)
+                (frame, tiles, cursor)
             };
 
             if let Some(c) = cursor {
@@ -397,13 +437,14 @@ impl RdpServerDisplayUpdates for Updates {
                     if f.width != l.capture.width || f.height != l.capture.height { continue; }
                     if l.capture.width > l.size.width {
                         f = f.crop(left, l.size.width);
+                        tiles = None; // 잘라 낸 자리는 타일 경계와 어긋난다.
                     }
                 }
                 if f.width != self.size.width || f.height != self.size.height {
                     self.size = DesktopSize { width: f.width, height: f.height };
                     self.pending.push_back(DisplayUpdate::Resize(self.size));
                 }
-                if let Some(b) = bitmap(f) {
+                if let Some(b) = bitmap(f, tiles) {
                     self.sent += 1;
                     if self.sent == 1 || self.sent % 300 == 0 {
                         tracing::info!(n = self.sent, w = b.width.get(), h = b.height.get(), "화면 보냄");
@@ -433,7 +474,7 @@ impl Frame {
     }
 }
 
-fn bitmap(f: Frame) -> Option<BitmapUpdate> {
+fn bitmap(f: Frame, tiles: Option<Tiles>) -> Option<BitmapUpdate> {
     Some(BitmapUpdate {
         x: 0,
         y: 0,
@@ -442,6 +483,7 @@ fn bitmap(f: Frame) -> Option<BitmapUpdate> {
         format: PixelFormat::BgrA32,
         data: f.data,
         stride: NonZeroUsize::new(f.stride)?,
+        tiles,
     })
 }
 
@@ -477,6 +519,33 @@ mod tests {
         // 좁은 세로 창 (실제 로그 1080x1196): Mac 해상도를 바꾸지 않고 줄여서 넣음
         let o = fit_size(d(1800, 1169), d(1080, 1196), 2.0);
         assert!(o.width <= 1080 && o.width >= 1072);
+    }
+
+    /// 화면을 건너뛰어도 그 사이에 바뀐 타일을 모두 알아야 한다. 하나라도 모르면 전체를 비교하게 한다.
+    #[test]
+    fn tiles_remember_changes_of_skipped_frames() {
+        let store = FrameStore::default();
+        let frame = |width| Frame { width, height: 64, stride: usize::from(width) * 4, data: vec![0; usize::from(width) * 256].into() };
+        let ages = || store.state.lock().unwrap().changed.clone();
+        store.push_changed(frame(192), Some(&[0, 1, 0]));
+        assert_eq!(ages(), Some(vec![1, 1, 1]), "앞 화면을 모르면 모두 바뀐 것으로");
+        store.push_changed(frame(192), Some(&[0, 1, 0]));
+        store.push_changed(frame(192), Some(&[0, 0, 1]));
+        assert_eq!(ages(), Some(vec![1, 2, 3]));
+        store.push_changed(frame(128), Some(&[0, 0]));
+        assert_eq!(ages(), Some(vec![4, 4]), "크기가 바뀌면 모두");
+        store.push_changed(frame(128), Some(&[0]));
+        assert_eq!(ages(), None, "개수가 다르면 모름");
+        store.push_changed(frame(128), Some(&[0, 0]));
+        assert_eq!(ages(), Some(vec![6, 6]));
+        store.push_frame(frame(128));
+        assert_eq!(ages(), None);
+        store.push_changed(frame(128), Some(&[0, 0]));
+        store.clear_frame();
+        store.push_changed(frame(128), Some(&[0, 0])); // 끊긴 뒤라 버려진다
+        store.open();
+        store.push_changed(frame(128), Some(&[0, 0]));
+        assert_eq!(ages(), Some(vec![9, 9]));
     }
 
     #[test]
@@ -570,5 +639,43 @@ mod tests {
             data: Bytes::from(vec![0u8; usize::from(w) * usize::from(h) * 4]) };
         store.push_frame(frame);
         assert!(u.newer_snapshot(), "잘라 보내는 모드에서도 새 프레임을 알아챔");
+    }
+
+    #[tokio::test]
+    async fn minimized_client_gets_nothing_then_the_latest_frame() {
+        use ironrdp_server::RdpServerDisplayUpdates as _;
+        use std::sync::atomic::Ordering;
+        let store = Arc::new(FrameStore::default());
+        let session = Arc::new(crate::session::Session::new(crate::session::Callbacks {
+            ctx: std::ptr::null_mut(), on_ui: None, on_keys: None, on_state: None,
+        }, crate::keymap::Config::default()));
+        let mut u = Updates {
+            store: Arc::clone(&store), session, send_cursor_shape: true, size: d(8, 8),
+            frame_seq: 0, cursor_seq: 0, pending: VecDeque::new(), sent: 0, viewport: None,
+        };
+        let push = |v: u8| store.push_frame(Frame { width: 8, height: 8, stride: 32, data: Bytes::from(vec![v; 256]) });
+        store.suppressed.store(true, Ordering::Relaxed);
+        for v in 1..=5 { push(v); }
+        assert!(tokio::time::timeout(Duration::from_millis(200), u.next_update()).await.is_err(), "최소화 중에 화면이 나감");
+        // 그 뒤로 새 프레임이 없어도 마지막 화면이 나와야 한다.
+        store.suppressed.store(false, Ordering::Relaxed);
+        let got = tokio::time::timeout(Duration::from_millis(500), u.next_update()).await.expect("다시 열었는데 화면이 안 옴");
+        let Ok(Some(DisplayUpdate::Bitmap(b))) = got else { panic!("화면이 아님") };
+        assert_eq!(b.data[0], 5);
+    }
+
+    /// 연결이 끝난 뒤 캡처가 멈추기 전에 들어온 화면이 다음 연결의 첫 화면으로 나가면 안 된다.
+    #[test]
+    fn frames_after_a_session_do_not_reach_the_next_one() {
+        let store = FrameStore::default();
+        let frame = |v: u8| Frame { width: 8, height: 8, stride: 32, data: Bytes::from(vec![v; 256]) };
+        store.push_frame(frame(1));
+        store.clear_frame();
+        store.push_frame(frame(2));
+        assert!(store.state.lock().unwrap().frame.is_none());
+        store.open();
+        assert!(store.state.lock().unwrap().frame.is_none());
+        store.push_frame(frame(3));
+        assert_eq!(store.state.lock().unwrap().frame.as_ref().unwrap().data[0], 3);
     }
 }

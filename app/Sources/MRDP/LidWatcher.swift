@@ -8,6 +8,8 @@ import IOKit
 final class LidWatcher {
     private let virtual = VirtualDisplay()
     private var timer: Timer?
+    /// 옛 가상 화면이 목록에서 사라질 때까지 확인을 미룬다 (외부 모니터로 잘못 보지 않게).
+    private var checkAfter = 0.0
     /// 가상 화면을 만든 직후
     var onCreate: (() -> Void)?
 
@@ -41,7 +43,20 @@ final class LidWatcher {
         }
     }
 
+    /// 가상 화면을 쓰는 중이면 새로 만든다. 만들었으면 true.
+    func rebuild() -> Bool {
+        guard timer != nil, virtual.displayID != nil else { return false }
+        let (w, h) = Self.rememberedSize
+        guard virtual.replace(width: w, height: h) else {
+            ServerController.log("가상 화면을 다시 만들지 못함")
+            return false
+        }
+        checkAfter = ProcessInfo.processInfo.systemUptime + 3
+        return true
+    }
+
     private func check() {
+        guard ProcessInfo.processInfo.systemUptime >= checkAfter else { return }
         let ours = virtual.displayID
         let displays = Self.activeDisplays().filter { $0 != ours }
         if let builtin = displays.first(where: { CGDisplayIsBuiltin($0) != 0 }) {

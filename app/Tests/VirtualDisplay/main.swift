@@ -35,9 +35,14 @@ func active() -> [CGDirectDisplayID] {
         } else {
             print("이 프로세스에 화면 기록 권한이 없어 캡처는 건너뜀")
         }
+        // 새로 만들기: 새 화면이 켜지고 옛 화면은 사라져야 한다.
+        precondition(v.replace(width: 1512, height: 982), "가상 화면을 다시 만들지 못함")
+        let next = v.displayID!
+        try? await Task.sleep(for: .seconds(2))
+        precondition(next != id && active().contains(next) && !active().contains(id), "바뀌지 않음: \(active())")
         v.destroy()
         try? await Task.sleep(for: .seconds(1))
-        precondition(!active().contains(id), "없앤 뒤에도 남아 있음")
+        precondition(!active().contains(next), "없앤 뒤에도 남아 있음")
         precondition(Set(active()) == Set(before), "원래 화면 구성으로 돌아오지 않음")
         print("OK")
     }
